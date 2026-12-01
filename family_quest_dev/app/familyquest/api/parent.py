@@ -1744,18 +1744,11 @@ async def save_public_access(body: PublicAccessIn, request: Request, me: dict = 
 @router.get("/nginx-snippet")
 async def nginx_snippet(request: Request, me: dict = Parent) -> dict:
     """The location block for the NGINX app of Home Assistant – for copying, or written to /share (POST)."""
-    from ..netinfo import home_access, nginx_snippet as snippet, share_dir
+    from ..netinfo import _read, home_access, nginx_snippet as snippet, share_dir
     fq = app_of(request)
     out = snippet(fq, await home_access(fq.settings))
     f = share_dir(fq.settings) / out["file"]
     return {**out, "share": str(share_dir(fq.settings)), "exists": f.is_file(), "same": f.is_file() and _read(f) == out["text"]}
-
-
-def _read(f) -> str | None:
-    try:
-        return f.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
 
 
 class SnippetIn(BaseModel):
@@ -1768,32 +1761,55 @@ async def write_nginx_snippet(body: SnippetIn, request: Request, me: dict = Pare
     """Writes the block to /share/nginx_proxy_default_familyquest.conf (always this one file per channel, beta and dev
     …_familyquest_beta.conf / _dev.conf – netinfo.nginx_names) – an existing different
     file only with overwrite (409 first: the parents confirm a second time); never silently."""
-    from ..netinfo import home_access, nginx_snippet as snippet, share_dir
+    from ..netinfo import FileRefused, home_access, nginx_snippet as snippet, write_snippet
     fq = app_of(request)
     out = snippet(fq, await home_access(fq.settings))
-    folder = share_dir(fq.settings)
-    f = folder / out["file"]
+    try:
+        return await asyncio.to_thread(write_snippet, fq, out, body.overwrite)
+    except FileRefused as e:
+        raise HTTPException(e.code, str(e)) from None
 
-    def write() -> dict:
-        if not folder.is_dir():
-            raise HTTPException(400, _t("The /share folder of Home Assistant is not available"))
-        if f.is_symlink() or (f.exists() and not f.is_file()):
-            raise HTTPException(400, _t("The file cannot be written"))
-        if f.is_file():
-            if _read(f) == out["text"]:
-                return {"ok": True, "path": str(f), "written": False}
-            if not body.overwrite:
-                raise HTTPException(409, _t("The file exists already – overwrite it?"))
-        tmp = folder / (out["file"] + ".tmp")
-        try:
-            tmp.unlink(missing_ok=True)
-            tmp.write_text(out["text"], encoding="utf-8")
-            os.replace(tmp, f)
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            raise HTTPException(400, _t("The file cannot be written")) from None
-        return {"ok": True, "path": str(f), "written": True}
-    return await asyncio.to_thread(write)
+
+# ---------------------------------------------------------------- HTTPS through the NGINX app: status, setup, undo
+@router.get("/nginx-status")
+async def nginx_status(request: Request, probe: bool = True, me: dict = Parent) -> dict:
+    """The NGINX app (installed, running, domain, customize), our file in /share and the test of the App URL."""
+    from ..netinfo import nginx_status as status
+    return await status(app_of(request), with_probe=probe)
+
+
+class NginxSetupIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: bool = False
+    overwrite: bool = False
+
+
+async def _nginx_run(fn):
+    from ..netinfo import FileRefused, SupervisorError, supervisor_message
+    try:
+        return await fn()
+    except FileRefused as e:
+        raise HTTPException(e.code, str(e)) from None
+    except SupervisorError as e:
+        raise HTTPException(403 if e.kind == "forbidden" else 502, supervisor_message(e)) from None
+
+
+@router.post("/nginx-setup")
+async def nginx_setup(body: NginxSetupIn, request: Request, me: dict = Parent) -> dict:
+    """Sets up HTTPS in the NGINX app (netinfo.nginx_setup) – only with confirm: the parents saw what changes."""
+    from ..netinfo import nginx_setup as setup
+    if not body.confirm:
+        raise HTTPException(400, _t("Please confirm the changes in the NGINX app first"))
+    fq = app_of(request)
+    return await _nginx_run(lambda: setup(fq, overwrite=body.overwrite, who=str(me.get("name") or "")))
+
+
+@router.post("/nginx-undo")
+async def nginx_undo(request: Request, me: dict = Parent) -> dict:
+    """customize.active of the NGINX app back to its value before the setup, then restart it."""
+    from ..netinfo import nginx_undo as undo
+    fq = app_of(request)
+    return await _nginx_run(lambda: undo(fq, who=str(me.get("name") or "")))
 
 
 # ---------------------------------------------------------------- Home Assistant / Family Planer

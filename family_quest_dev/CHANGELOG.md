@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2-dev.15
+
+- Automatic HTTPS setup of the NGINX app (checklist, one confirmation, restart, test, undo); Supervisor role manager
+
 ## 1.2.2-dev.14
 
 - App URL (was public address); the app link uses a newly saved app URL at once
