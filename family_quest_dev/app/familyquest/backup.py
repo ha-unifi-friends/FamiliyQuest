@@ -170,6 +170,7 @@ SETTINGS: dict[str, str] = {
     "ha_integration_poll": ENV,
     "public_url": ENV,                                 # the public address of this installation (reverse proxy, QR codes)
     "trusted_proxies": ENV,                            # the reverse proxies in front of this installation
+    "nginx_undo": ENV,                                 # customize.active of this Home Assistant's NGINX app before the setup
     "last_backup": ENV,                                # «Last backup» of this installation
 }
 # parts of a setting that belong to the installation (the rest of the setting follows its kind)

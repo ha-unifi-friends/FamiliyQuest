@@ -441,3 +441,20 @@ details.game-sec[open] > summary h2::before { content: "▾"; }
 .file-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; clip-path: inset(50%); }
 .file-pick { align-items: center; gap: 10px; position: relative; }
 .file-name { overflow-wrap: anywhere; }
+/* HTTPS through the NGINX app: the banner of «Link for tablets and phones» and the setup dialog (parent-settings.js) */
+.https-banner { border-radius: 14px; padding: 12px 14px; margin-bottom: 14px; border: 2px solid var(--line); }
+.https-banner.ok { border-color: var(--good); background: var(--good-bg); }
+.https-banner.warn { border-color: var(--warn); }
+.https-banner.info { border-color: var(--accent); }
+.https-banner p { margin: 0 0 8px; }
+.https-banner .https-title, .https-dlg .https-title { font-weight: 700; overflow-wrap: anywhere; }
+.https-banner .btn.big { max-width: 100%; }
+.https-dlg h2 { margin-top: 0; }
+.https-check { list-style: none; padding: 0; margin: 8px 0; }
+.https-step { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.https-step:last-child { border-bottom: 0; }
+.https-ic { flex: 0 0 1.6em; text-align: center; font-weight: 700; }
+.https-step.ok .https-ic { color: var(--good-text); } .https-step.bad .https-ic { color: var(--bad-text); }
+.https-step.todo .https-ic { color: var(--muted, inherit); } .https-step.warn .https-ic, .https-step.run .https-ic { color: var(--warn-text, var(--warn)); }
+.https-changes ul { padding-left: 1.3em; margin: 4px 0; }
+.good-text { color: var(--good-text); }
