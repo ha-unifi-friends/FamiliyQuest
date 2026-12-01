@@ -501,6 +501,44 @@ empty translation goes back to the standard. Learning content is not translated 
   Android (Chrome: ⋮ → «Install app» / «Add to home screen»; Samsung Internet: ≡ → «Add page to» → «Home screen»).
   Where the browser offers it, an «Install» button does it in one tap. The entry is hidden in the installed app.
 
+## HTTPS / reverse proxy (e.g. https://ha.example.org/familyquest/)
+
+Family Quest can also run behind a reverse proxy with HTTPS under a sub-path – for example the **NGINX app** of Home
+Assistant (NGINX Home Assistant SSL proxy, with the Let's Encrypt certificate of your domain). The app only uses
+relative addresses, so the sub-path needs nothing else: NGINX cuts `/familyquest` off (`proxy_pass …:8099/`), the
+start page, the app, the parent area, the guest page, the planner with its WebSocket, pictures, the manifest and the
+offline cache (service worker, only over https) all work under `/familyquest/`.
+
+Parent area › Settings › **📱 Link for tablets and phones**:
+
+- **Public address** (e.g. `https://ha.example.org/familyquest/`): the QR code, the poster, guest invitations, the
+  kiosk link and «⭐ Family Quest App» (in Home Assistant) point there. Only `http`/`https`, no user or password, no
+  `?`/`#`; the address always ends with `/`. **↺ Back to automatic** = the direct access again
+  (`http://<IP of Home Assistant>:<port>/`). When you open the parent area through a trusted proxy, the address it
+  reports is offered («Detected: … – Use it»); it is never taken by itself.
+- **Trusted proxies** (e.g. `172.30.32.0/23`, the Home Assistant network the NGINX app comes from): behind a proxy
+  every request comes from the proxy. Only from these addresses Family Quest reads `X-Forwarded-For` (else
+  `X-Real-IP`) and takes the right-most address that is not a trusted proxy – the device's real address for the
+  network filter, the guest networks, the login log and the device names. From every other client these headers are
+  ignored, so nobody can pretend to be in the home network. Home Assistant ingress stays as it was, and the Home
+  Assistant user headers are only ever trusted through ingress – never from a proxy. Saving proxies that would make
+  your own device an address outside the parent networks is refused.
+- **🔒 Over HTTPS (NGINX app)** – the NGINX block, filled in with the path of the public address and the app's host
+  name in the Home Assistant network (internal port 8099), with `allow` for your home network (the *allowed networks*
+  of the app, else the network of Home Assistant) and `deny all`:
+  1. Save the public address and add `172.30.32.0/23` to the trusted proxies.
+  2. Put the block into `/share/nginx_proxy_default_familyquest.conf`: **📋 Copy** it, or **💾 Write file to /share**
+     (after a confirmation; if the file exists with other content, a second confirmation asks before it is
+     overwritten – Family Quest never overwrites it silently and only ever writes this one file).
+  3. NGINX app › Configuration: `customize` › `active: true` (`default: nginx_proxy_default*.conf`), then restart the
+     NGINX app.
+
+**Important:** whoever reaches Family Quest directly is only stopped by the **PIN of the profiles**. Keep the
+`allow`/`deny` lines for your home network and never open the address to the internet without them. The option
+`direct_access` must stay on (the NGINX app reaches the app inside Home Assistant); to use only HTTPS, empty the port
+8099 under the app's *Network* settings. «Sign in with Home Assistant» in the app works at the public address too
+(NGINX passes the `Host`).
+
 ## Security in the parent area
 
 The add-on runs with its own **AppArmor profile** (`apparmor.txt`): it reads its program files but writes only to
