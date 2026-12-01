@@ -118,16 +118,23 @@ function cleanPublicUrl(v) {
   return `${u.protocol}//${u.host}${path}`;
 }
 
+/** Nabu Casa (Home Assistant Cloud) only reaches Home Assistant itself: such a public address leads to the HA login. */
+function isNabuCasa(v) {
+  try { return /(^|\.)nabu\.casa\.?$/i.test(new URL(String(v || "").trim()).hostname); } catch { return false; }
+}
+
 function linkSection() {
   const pub = h("input", { type: "url", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("Public address") });
   const proxies = h("input", { type: "text", spellcheck: false, autocomplete: "off", translate: "no", placeholder: "172.30.32.0/23", "aria-label": T("Trusted proxies") });
   const qr = h("div.qr-box"), warn = h("div"), shown = h("p.small.link-now", { translate: "no" }), msg = h("p.small.bad", { role: "alert", hidden: true });
   const autoHint = h("span.hint"), detected = h("div.row.wrap.small", { hidden: true }), proxyTip = h("div.row.wrap.small");
   const back = h("button.btn.small.ghost", { type: "button", hidden: true }, "↺ ", T("Back to automatic"));
+  const nabu = h("p.small.warn-text.nabu-warn", { role: "status", hidden: true }, "⚠️ ", T("This address only leads to the Home Assistant login – QR code and guest links will not work."));
   let d = {}, link = "";
   const draw = () => {
     const v = cleanPublicUrl(pub.value);
     msg.hidden = v !== null;
+    nabu.hidden = !v || !isNabuCasa(v);
     if (v === null) msg.textContent = I18N.tr(T("Not a valid address: http:// or https://, without user, ? or #, e.g. https://ha.example.org/familyquest/"));
     link = v || (d.public_url && v === null ? d.public_url : appBase({ ...d, base: null }));
     qr.replaceChildren(link ? qrSvg(link) : "");
@@ -161,9 +168,11 @@ function linkSection() {
   pub.addEventListener("input", draw);
   proxies.addEventListener("input", tip);
   back.onclick = () => save({ public_url: "" });
-  const saveBtn = h("button.btn.small", { type: "button", onclick: () => {
+  const saveBtn = h("button.btn.small", { type: "button", onclick: async () => {
     const v = cleanPublicUrl(pub.value);
     if (v === null) { draw(); pub.focus(); return; }
+    if (v !== (d.public_url || "") && isNabuCasa(v)
+      && !(await confirmDialog(T("This address only leads to the Home Assistant login – QR code and guest links will not work."), { ok: T("Save anyway"), danger: true }))) return;
     save({ public_url: v, trusted_proxies: proxies.value });
   } }, "✓ ", T("Save"));
   // 🔒 Over HTTPS: the block for the NGINX app of Home Assistant (copy, or write it to /share after a confirmation)
@@ -211,9 +220,10 @@ function linkSection() {
     h("div.qr-row", qr, h("div.grow.link-form",
       shown,
       h("label.field", h("span", T("Public address"), fieldInfo(T("Optional, e.g. https://ha.example.org/familyquest/ behind the NGINX app of Home Assistant. The QR code, the poster, guest invitations and the kiosk link then use it."))), pub, autoHint),
-      detected, msg,
+      nabu, detected, msg,
       h("label.field", h("span", T("Trusted proxies"), fieldInfo(T("Needed behind NGINX for the right addresses of the devices (network filter, login log): Family Quest reads X-Forwarded-For only from these addresses – from nobody else. For the NGINX app of Home Assistant: 172.30.32.0/23."))), proxies),
       proxyTip,
+      h("p.small.muted.nabu-hint", "☁️ ", T("Away from home with Nabu Casa: open Family Quest in Home Assistant (sidebar) – parents and children linked to a Home Assistant user. QR code, tablets without login and guests need the home network or your own domain (NGINX).")),
       h("div.row.wrap", saveBtn, back,
         h("button.btn.small.ghost", { type: "button", onclick: () => printPoster(link) }, "🖨️ ", T("Print poster"))))),
     help);

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2-beta.13
+
+- NGINX help: stable, beta and dev each get their own file in /share and default path (/familyquest/, /familyquest-beta/, /familyquest-dev/) - they run in parallel
+- Link for tablets: a hint for Nabu Casa (use the Home Assistant sidebar) and a warning before saving a Nabu Casa address as the public address
+
 ## 1.2.2-beta.12
 
 - HTTPS / reverse proxy: set a public address (e.g. https://ha.example.org/familyquest/) in Settings > Link for tablets - QR code, poster, kiosk link, guest invitations and the app link use it

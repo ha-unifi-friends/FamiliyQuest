@@ -527,9 +527,10 @@ Parent area › Settings › **📱 Link for tablets and phones**:
   name in the Home Assistant network (internal port 8099), with `allow` for your home network (the *allowed networks*
   of the app, else the network of Home Assistant) and `deny all`:
   1. Save the public address and add `172.30.32.0/23` to the trusted proxies.
-  2. Put the block into `/share/nginx_proxy_default_familyquest.conf`: **📋 Copy** it, or **💾 Write file to /share**
-     (after a confirmation; if the file exists with other content, a second confirmation asks before it is
-     overwritten – Family Quest never overwrites it silently and only ever writes this one file).
+  2. Put the block into `/share/nginx_proxy_default_familyquest.conf` (beta and dev: their own file, see below):
+     **📋 Copy** it, or **💾 Write file to /share** (after a confirmation; if the file exists with other content, a
+     second confirmation asks before it is overwritten – Family Quest never overwrites it silently and only ever
+     writes this one file).
   3. NGINX app › Configuration: `customize` › `active: true` (`default: nginx_proxy_default*.conf`), then restart the
      NGINX app.
 
@@ -538,6 +539,33 @@ Parent area › Settings › **📱 Link for tablets and phones**:
 `direct_access` must stay on (the NGINX app reaches the app inside Home Assistant); to use only HTTPS, empty the port
 8099 under the app's *Network* settings. «Sign in with Home Assistant» in the app works at the public address too
 (NGINX passes the `Host`).
+
+**Stable, beta and dev side by side:** each channel is its own app (own data, settings, host name and host port:
+stable 8099, beta 8098, dev 8097 – inside Home Assistant always 8099), so each can have its own public address behind
+the same NGINX app. Each writes its own file with its own default path, so the blocks never replace each other:
+
+| App | File in `/share` | Default path |
+| --- | --- | --- |
+| Family Quest | `nginx_proxy_default_familyquest.conf` | `/familyquest/` |
+| Family Quest Beta | `nginx_proxy_default_familyquest_beta.conf` | `/familyquest-beta/` |
+| Family Quest Dev | `nginx_proxy_default_familyquest_dev.conf` | `/familyquest-dev/` |
+
+For example `https://ha.example.org/familyquest-beta/` for the beta and `https://ha.example.org/familyquest-dev/` for
+the dev app: set the public address in each app, write each block, restart the NGINX app once. The NGINX app picks up
+all three files (`nginx_proxy_default*.conf`); `location /familyquest/` does not match `/familyquest-beta/` (the path
+ends with `/`). Use different paths when you set your own – two apps on the same path cannot work.
+
+**Away from home – which way works for what:**
+
+| Way | Who can use it |
+| --- | --- |
+| Home network (`http://<IP of Home Assistant>:<port>/`) | everything: QR code, poster, tablets without login, guests |
+| Own domain through the NGINX app (above) | everything, like at home – only for the networks the `allow` lines let in |
+| Nabu Casa (Home Assistant Cloud) | only Family Quest in the Home Assistant sidebar, after the Home Assistant login: parents and children linked to a Home Assistant user |
+
+Nabu Casa only reaches Home Assistant itself (port 8123), not the app's own port. A `…ui.nabu.casa` address as the
+public address therefore only leads to the Home Assistant login – QR codes, posters, guest links and tablets without
+a Home Assistant login do not work there. Family Quest warns before saving such an address.
 
 ## Security in the parent area
 
