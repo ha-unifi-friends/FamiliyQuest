@@ -131,6 +131,16 @@ function linkSection() {
   const back = h("button.btn.small.ghost", { type: "button", hidden: true }, "↺ ", T("Back to automatic"));
   const nabu = h("p.small.warn-text.nabu-warn", { role: "status", hidden: true }, "⚠️ ", T("This address only leads to the Home Assistant login – QR code and guest links will not work."));
   let d = {}, link = "";
+  const banner = h("div.https-banner", { role: "status", hidden: true });
+  const httpsWanted = u => /^https:/i.test(u || "") && !isNabuCasa(u);
+  const loadStatus = async () => {
+    if (!httpsWanted(d.public_url)) { banner.hidden = true; return null; }
+    let st;
+    try { st = await api("parent/nginx-status"); } catch { banner.hidden = true; return null; }
+    httpsBanner(banner, st, { setup: () => httpsSetupDialog({ onDone: loadStatus, openManual }), undo: () => httpsUndo(loadStatus) });
+    return st;
+  };
+  const openManual = () => { help.open = true; loadHelp(); help.scrollIntoView({ block: "start", behavior: "smooth" }); };
   const draw = () => {
     const v = cleanPublicUrl(pub.value);
     msg.hidden = v !== null;
@@ -162,9 +172,13 @@ function linkSection() {
     } }, "+ 172.30.32.0/23"), h("span.muted", T("(Home Assistant network, NGINX app)"))]));
   };
   const save = async body => {
-    try { const d = await call("parent/public-access", { method: "PUT", body }); show(d); toast(T("Saved"), "good");
-      if (P.appLink || (P.info && P.info.via_ha)) P.appLink = { ...(P.appLink || {}), public_url: d.public_url || null };   // the ⭐ app link (QR dialog) at once – no restart
-      if (help.open) loadHelp(); }
+    const before = d.public_url || "";
+    try { const r = await call("parent/public-access", { method: "PUT", body }); show(r); toast(T("Saved"), "good");
+      if (P.appLink || (P.info && P.info.via_ha)) P.appLink = { ...(P.appLink || {}), public_url: r.public_url || null };   // the ⭐ app link (QR dialog) at once – no restart
+      if (help.open) loadHelp();
+      // a new https App URL: the HTTPS setup comes up at once – without it the QR code leads nowhere
+      if (httpsWanted(r.public_url) && r.public_url !== before) httpsSetupDialog({ onDone: loadStatus, openManual });
+      else loadStatus(); }
     catch (e) { msg.hidden = false; msg.textContent = e.message; }
   };
   pub.addEventListener("input", draw);
@@ -199,6 +213,7 @@ function linkSection() {
       loadHelp();
     };
     helpBody.replaceChildren(
+      h("p.small", "💡 ", T("Easier: «🔧 Set up HTTPS» does all of this by itself, the restart of the NGINX app included. The steps below are the manual way, e.g. without the manager role.")),
       h("p.warn-text", "⚠️ ", T("Whoever reaches Family Quest directly is only stopped by the PIN of the profiles. Only let your home network in (allow / deny in the block) and never open it to the internet without that.")),
       h("ol.small.nginx-steps",
         h("li", T("Save the app URL above (e.g. https://ha.example.org/familyquest/) and add 172.30.32.0/23 to the trusted proxies.")),
@@ -216,8 +231,9 @@ function linkSection() {
       h("p.small.muted", T("Direct access (direct_access) must stay on – the NGINX app reaches Family Quest inside Home Assistant. To use only HTTPS, empty the port 8099 in the app's Network settings.")));
   };
   help.addEventListener("toggle", () => { if (help.open) loadHelp(); });
-  call("parent/direct-access").then(show).catch(() => show({}));
+  call("parent/direct-access").then(r => { show(r); loadStatus(); }).catch(() => show({}));
   return section("📱 " + I18N.tr(T("Link for tablets and phones")),
+    banner,
     warn,
     h("div.qr-row", qr, h("div.grow.link-form",
       shown,
@@ -229,6 +245,144 @@ function linkSection() {
       h("div.row.wrap", saveBtn, back,
         h("button.btn.small.ghost", { type: "button", onclick: () => printPoster(link) }, "🖨️ ", T("Print poster"))))),
     help);
+}
+
+// ---------------------------------------------------------------- HTTPS through the NGINX app: banner, setup, undo
+/** The banner at the top of «Link for tablets and phones» for an https App URL (not Nabu Casa): HTTPS works – or not
+ *  yet, with the big «Set up HTTPS» button; «Update HTTPS» when the App URL changed after the setup. */
+function httpsBanner(el, st, { setup, undo }) {
+  if (!st || !st.https || st.nabu) { el.hidden = true; return; }
+  const url = h("a", { href: st.public_url, target: "_blank", rel: "noopener", translate: "no" }, st.public_url);
+  const undoBtn = st.undo ? h("button.btn.small.ghost", { type: "button", onclick: undo }, "↩ ", T("Undo")) : "";
+  let cls, body;
+  if (st.needs_update) {
+    cls = "warn";
+    body = [h("p.https-title", "⚠️ ", T("The App URL changed – the HTTPS block is outdated")),
+      h("div.row.wrap", h("button.btn", { type: "button", onclick: setup }, "🔄 ", T("Update HTTPS")), undoBtn)];
+  } else if (st.ready) {
+    cls = "ok";
+    body = [h("p.https-title", "✅ ", T("HTTPS active"), " – ", url),
+      st.test === "active" ? h("p.small", "🔒 ", T("HTTPS works only in the home network ✓")) : "",
+      undoBtn ? h("div.row.wrap", undoBtn) : ""];
+  } else if (st.test === "unreachable" && st.file_current && st.customize_active && st.running) {
+    cls = "info";
+    body = [h("p.https-title", "❔ ", T("HTTPS is set up, but Home Assistant cannot reach the address itself")),
+      h("p.small", T("Open the link on a device in the home network to check it:"), " ", url),
+      h("div.row.wrap", h("button.btn.small.ghost", { type: "button", onclick: setup }, "🔧 ", T("Check again")), undoBtn)];
+  } else {
+    cls = "warn";
+    body = [h("p.https-title", "⚠️ ", T("HTTPS not set up yet – the QR code does not work yet")),
+      h("div.row.wrap", h("button.btn.big", { type: "button", onclick: setup }, "🔧 ", T("Set up HTTPS")), undoBtn)];
+  }
+  el.className = "https-banner " + cls;
+  el.replaceChildren(...body);
+  el.hidden = false;
+}
+
+/** «Set up HTTPS»: the checklist with the live state (file, NGINX app, custom configuration, domain, test), what will
+ *  be changed in the NGINX app, then – only after «Set up now» – the setup with progress and the result per step. */
+async function httpsSetupDialog({ onDone, openManual }) {
+  const list = h("ul.https-check"), changes = h("div.https-changes"), note = h("div.https-note", { role: "status" });
+  const go = h("button.btn.good", { type: "button" }, "✓ ", T("Set up now"));
+  const cancel = h("button.btn.ghost", { type: "button" }, T("Cancel"));
+  const title = h("h2", "🔧 ", T("Set up HTTPS"));
+  const m = modal(h("div.form.https-dlg", title, note, list, changes, h("div.row.wrap.ask-btns", go, cancel)), { onClose: () => onDone && onDone() });
+  cancel.onclick = () => m.close();
+  list.replaceChildren(h("li.muted", "⏳ ", T("Checking…")));
+  go.disabled = true;
+  let st;
+  try { st = await api("parent/nginx-status"); } catch (e) { list.replaceChildren(h("li.bad", e.message)); return; }
+  const icon = { ok: "✓", todo: "○", warn: "⚠️", bad: "✗", run: "⏳" };
+  const row = (state, label, ...detail) => h("li.https-step." + state, h("span.https-ic", { "aria-hidden": "true" }, icon[state]),
+    h("div", h("strong", label), detail.filter(Boolean).length ? h("div.small.muted", ...detail) : ""));
+  const fileName = h("code", { translate: "no" }, "/share/" + st.file);
+  const installLink = () => P.info && P.info.via_ha
+    ? h("a", { href: st.addon_link, target: "_top" }, T("Install the NGINX app in Home Assistant"))
+    : T("Home Assistant › Settings › Apps › «NGINX Home Assistant SSL proxy» – install it, set your domain and start it.");
+  const testText = t => t === "ok" ? T("Family Quest answers at the App URL.")
+    : t === "active" ? T("NGINX answers for the App URL – only the home network may come in.")
+    : t === "unreachable" ? T("Home Assistant cannot reach the address itself – open the link on a device in the home network.")
+    : T("The App URL does not lead to Family Quest yet.");
+  const draw = (res, running) => {
+    const sp = res ? res.steps || {} : {};
+    const step = (k, fallback) => running ? "run" : sp[k] ? (sp[k].ok ? "ok" : k === "test" || k === "restart" ? "bad" : "warn") : fallback;
+    const test = res && res.probe ? res.probe.state : st.test;
+    const dom = sp.domain ? sp.domain : { ok: st.domain_matches, value: st.domain, want: st.host };
+    const domainDetail = dom.ok === false
+      ? I18N.tr(T("NGINX app: «{0}», App URL: «{1}» – Family Quest does not change the domain; set the same in both.")).replace("{0}", dom.value || "–").replace("{1}", dom.want || "–")
+      : null;
+    const defDetail = (sp.default ? !sp.default.ok : st.default_matches === false && !st.default_missing)
+      ? I18N.tr(T("customize › default is «{0}» and does not include our file – set it to nginx_proxy_default*.conf in the NGINX app.")).replace("{0}", sp.default ? sp.default.value : st.customize_default)
+      : null;
+    list.replaceChildren(
+      row(step("file", st.file_current ? "ok" : "todo"), T("File in /share"), fileName, !res && !st.file_current ? [" – ", st.file_exists && !st.file_ours ? T("exists with other content – will be replaced after a question") : T("will be written")] : ""),
+      row(st.installed === false ? "bad" : step("restart", st.running ? "ok" : st.installed ? "todo" : "warn"), T("NGINX app installed and running"),
+        st.installed === false ? installLink() : st.version ? h("span", { translate: "no" }, "v" + st.version) : "",
+        !res && st.installed && !st.running ? [" – ", T("will be started")] : ""),
+      row(defDetail ? "warn" : step("active", st.customize_active ? "ok" : "todo"), T("«Custom configuration» on"),
+        defDetail || (!res && !st.customize_active ? T("will be switched on (customize › active)") : ""),
+        !defDetail && !res && st.default_missing ? h("div", I18N.tr(T("customize › default is empty – will be set to {0}")).replace("{0}", "nginx_proxy_default*.conf")) : ""),
+      row(domainDetail ? "warn" : step("domain", st.domain_matches ? "ok" : "todo"), T("Domain matches"), domainDetail || (st.domain ? h("span", { translate: "no" }, st.domain) : "")),
+      row(running ? "run" : test === "ok" || test === "active" ? "ok" : test === "unreachable" ? "warn" : res ? "bad" : "todo", T("Test"), testText(test)));
+  };
+  const what = () => {
+    const items = [];
+    if (!st.file_current) items.push(h("li", I18N.tr(T("Write the NGINX block to {0}")).replace("{0}", "/share/" + st.file)));
+    if (!st.customize_active) items.push(h("li", T("NGINX app: switch on «Custom configuration» (customize › active)")));
+    if (st.default_missing) items.push(h("li", I18N.tr(T("NGINX app: set customize › default to {0} (it is empty)")).replace("{0}", "nginx_proxy_default*.conf")));
+    items.push(h("li", T("Restart the NGINX app (everything behind it is offline for a few seconds)")));
+    changes.replaceChildren(h("p", h("strong", T("What Family Quest changes:"))), h("ul.small", ...items),
+      h("p.small", T("Nothing else in the NGINX app changes: domain, certificate, servers, Cloudflare and HSTS stay as they are.")),
+      st.undo || !st.customize_active ? h("p.small.muted", T("«Undo» switches the custom configuration back off later.")) : "");
+  };
+  if (st.needs_update) { title.replaceChildren("🔄 ", T("Update HTTPS")); go.replaceChildren("✓ ", T("Update now")); }
+  draw(null, false);
+  what();
+  const manualBtn = () => h("button.btn.small.ghost", { type: "button", onclick: () => { m.close(); openManual && openManual(); } }, "📋 ", T("Show the manual steps"));
+  if (st.error) note.replaceChildren(h("p.warn-text", "⚠️ ", st.message), h("p.small", T("The manual way still works:"), " ", manualBtn()));
+  if (st.installed === false) { changes.replaceChildren(h("p.warn-text", T("First install the NGINX app – then open this dialog again."))); return; }
+  if (st.error) return;
+  go.disabled = false;
+  const run = async overwrite => {
+    go.disabled = true; cancel.disabled = true;
+    note.replaceChildren(h("p", "⏳ ", T("Setting up – the NGINX app restarts, this takes up to 30 seconds…")));
+    draw(null, true);
+    let r;
+    try { r = await api("parent/nginx-setup", { method: "POST", body: { confirm: true, overwrite } }); }
+    catch (e) {
+      cancel.disabled = false;
+      if (e.status === 409 && !overwrite) {
+        note.replaceChildren();
+        draw(null, false);
+        if (await confirmDialog(I18N.tr(T("{0} exists already with other content. Replace it? Your own changes in it are lost.")).replace("{0}", "/share/" + st.file), { ok: T("Overwrite"), danger: true })) return run(true);
+        go.disabled = false;
+        return;
+      }
+      draw(null, false);
+      note.replaceChildren(h("p.warn-text", "✗ ", e.message), h("p.small", T("The manual way still works:"), " ", manualBtn()));
+      go.disabled = false;
+      return;
+    }
+    cancel.disabled = false;
+    if (r.result === "not_installed") { st.installed = false; draw(null, false); note.replaceChildren(h("p.warn-text", T("First install the NGINX app – then open this dialog again."))); return; }
+    draw(r, false);
+    const test = r.probe && r.probe.state;
+    note.replaceChildren(r.ok
+      ? h("div", h("p.https-title.good-text", "✅ ", T("HTTPS is set up")), test === "active" ? h("p.small", "🔒 ", T("HTTPS works only in the home network ✓")) : "")
+      : h("div", h("p.warn-text", "⚠️ ", T("Not everything is ready – see the marked steps.")), h("p.small", T("What is left can be done by hand:"), " ", manualBtn())));
+    changes.replaceChildren(r.steps && r.steps.active && r.steps.active.changed
+      ? h("p.small.muted", T("«Undo» (in the banner) switches the custom configuration back off.")) : "");
+    go.hidden = true;
+    cancel.replaceChildren(T("Close"));
+  };
+  go.onclick = () => run(!!st.file_ours);
+}
+
+async function httpsUndo(after) {
+  if (!(await confirmDialog(T("Switch «Custom configuration» of the NGINX app back off and restart it? The App URL then no longer works over HTTPS."), { ok: T("Undo"), danger: true }))) return;
+  try { await api("parent/nginx-undo", { method: "POST" }); toast(T("Undone – the NGINX app was restarted"), "good"); }
+  catch (e) { toast(e.message, "bad"); }
+  after && after();
 }
 
 async function printPoster(link) {
