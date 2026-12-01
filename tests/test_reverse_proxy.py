@@ -264,6 +264,75 @@ def test_nginx_snippet_write(client, monkeypatch, tmp_path):
     assert client.post("/api/parent/nginx-snippet", json={}).status_code in (401, 403)                     # parents only
 
 
+@pytest.mark.parametrize("slug,dev,file,path", [
+    ("family_quest", "", "nginx_proxy_default_familyquest.conf", "/familyquest/"),
+    ("family_quest_beta", "", "nginx_proxy_default_familyquest_beta.conf", "/familyquest-beta/"),
+    ("family_quest_dev", "dev", "nginx_proxy_default_familyquest_dev.conf", "/familyquest-dev/"),
+])
+def test_nginx_file_and_path_per_channel(client, monkeypatch, slug, dev, file, path):
+    """Stable, beta and dev side by side behind one NGINX app: each its own file and default path."""
+    from familyquest import channel
+    monkeypatch.setattr(channel, "_channel", dev)
+    monkeypatch.setattr(client.app.state.fq.settings, "entity_prefix", slug)
+    ph, _, _ = setup_family(client)
+    _fake_access(monkeypatch)
+    d = client.get("/api/parent/nginx-snippet", headers=ph).json()
+    assert d["file"] == file and d["path"] == path and d["default_path"] == path
+    assert d["file"].startswith("nginx_proxy_default") and d["file"].endswith(".conf")   # the NGINX app's include
+    assert f"location {path} {{" in d["text"] and f"location = {path.rstrip('/')} {{" in d["text"]
+    # an own public address still wins
+    client.put("/api/parent/public-access", json={"public_url": "https://ha.example.org/x/"}, headers=ph)
+    assert client.get("/api/parent/nginx-snippet", headers=ph).json()["path"] == "/x/"
+
+
+def test_nginx_names_differ():
+    from familyquest import channel
+    seen = set()
+    for slug, dev in (("family_quest", ""), ("family_quest_beta", ""), ("family_quest_dev", "dev"), ("family_quest", "dev")):
+        channel._channel, old = dev, channel._channel
+        try:
+            seen.add(netinfo.nginx_names(SimpleNamespace(entity_prefix=slug)))
+        finally:
+            channel._channel = old
+    assert len(seen) == 3          # the dev marker alone makes the dev channel too
+
+
+def test_nginx_write_in_dev_keeps_the_stable_file(client, monkeypatch, tmp_path):
+    from familyquest import channel
+    ph, _, _ = setup_family(client)
+    _fake_access(monkeypatch)
+    share = tmp_path / "share_y"
+    share.mkdir()
+    stable = share / "nginx_proxy_default_familyquest.conf"
+    stable.write_text("# the stable app's block\n")
+    client.app.state.fq.settings.share_dir = share
+    monkeypatch.delenv("FQ_SHARE_DIR", raising=False)
+    monkeypatch.setattr(channel, "_channel", "dev")
+    monkeypatch.setattr(client.app.state.fq.settings, "entity_prefix", "family_quest_dev")
+    r = client.post("/api/parent/nginx-snippet", json={"overwrite": True}, headers=ph)
+    assert r.status_code == 200 and r.json()["written"]
+    assert stable.read_text() == "# the stable app's block\n"
+    assert "location /familyquest-dev/ {" in (share / "nginx_proxy_default_familyquest_dev.conf").read_text()
+
+
+def test_nabu_casa_warning():
+    """Nabu Casa only reaches the Home Assistant login: a hint and a warning (with a confirm) in the link settings."""
+    import json
+    from pathlib import Path
+    web = Path(netinfo.__file__).resolve().parent.parent / "web"
+    js = (web / "parent-settings.js").read_text(encoding="utf-8")
+    keys = ["This address only leads to the Home Assistant login – QR code and guest links will not work.",
+            "Away from home with Nabu Casa: open Family Quest in Home Assistant (sidebar) – parents and children linked "
+            "to a Home Assistant user. QR code, tablets without login and guests need the home network or your own "
+            "domain (NGINX).", "Save anyway"]
+    assert "function isNabuCasa" in js and "nabu\\.casa" in js and "confirmDialog" in js
+    for k in keys:
+        assert f'T("{k}")' in js, k
+    for f in sorted(web.glob("i18n/*.json")):
+        d = json.loads(f.read_text(encoding="utf-8"))
+        assert all(d.get(k) for k in keys), f.name
+
+
 # ---------------------------------------------------------------- backup
 def test_settings_are_environment_values():
     for k in ("public_url", "trusted_proxies"):
