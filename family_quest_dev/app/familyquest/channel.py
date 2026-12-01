@@ -40,6 +40,14 @@ def is_dev() -> bool:
     return channel() == "dev"
 
 
+def release(slug: str = "") -> str:
+    """«stable», «beta» or «dev» – the dev marker, else the app slug (family_quest_beta, family_quest_dev; settings
+    .entity_prefix). Each channel is its own app and may run next to the others (netinfo: own NGINX file and path)."""
+    if is_dev() or slug.endswith("_dev"):
+        return "dev"
+    return "beta" if slug.endswith("_beta") else "stable"
+
+
 def hidden_games() -> frozenset:
     """The games that do not exist in this channel."""
     return frozenset() if is_dev() else DEV_GAMES

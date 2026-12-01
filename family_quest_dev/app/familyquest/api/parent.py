@@ -1765,7 +1765,8 @@ class SnippetIn(BaseModel):
 
 @router.post("/nginx-snippet")
 async def write_nginx_snippet(body: SnippetIn, request: Request, me: dict = Parent) -> dict:
-    """Writes the block to /share/nginx_proxy_default_familyquest.conf (always this one file) – an existing different
+    """Writes the block to /share/nginx_proxy_default_familyquest.conf (always this one file per channel, beta and dev
+    …_familyquest_beta.conf / _dev.conf – netinfo.nginx_names) – an existing different
     file only with overwrite (409 first: the parents confirm a second time); never silently."""
     from ..netinfo import home_access, nginx_snippet as snippet, share_dir
     fq = app_of(request)
