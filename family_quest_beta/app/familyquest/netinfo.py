@@ -106,6 +106,17 @@ def share_dir(s) -> Path:
     return Path("/share") if Path(s.data_dir) == Path("/data") else Path(s.data_dir).parent / "share"
 
 
+def nginx_names(s) -> tuple[str, str]:
+    """The NGINX file and the default path of this channel, so stable, beta and dev can run side by side behind the
+    same NGINX app: nginx_proxy_default_familyquest[_beta|_dev].conf (all picked up by its nginx_proxy_default*.conf)
+    and /familyquest[-beta|-dev]/ – «location /familyquest/» does not match /familyquest-beta/ (the slash)."""
+    from .channel import release
+    ch = release(getattr(s, "entity_prefix", "") or "")
+    if ch == "stable":
+        return NGINX_FILE, "/familyquest/"
+    return f"nginx_proxy_default_familyquest_{ch}.conf", f"/familyquest-{ch}/"
+
+
 def _nginx_allow(networks: list[str]) -> list[str]:
     """allow lines for NGINX from the network lists (a range becomes its CIDR blocks)."""
     out = []
@@ -122,14 +133,15 @@ def _nginx_allow(networks: list[str]) -> list[str]:
 
 
 def nginx_snippet(fq, acc: dict) -> dict:
-    """The location block for the NGINX app of Home Assistant (customize: /share/nginx_proxy_default_familyquest.conf):
-    the path of the public address, the app by its host name in the Home Assistant network (internal port 8099), the
+    """The location block for the NGINX app of Home Assistant (customize: /share/nginx_proxy_default_familyquest.conf,
+    beta and dev their own file – nginx_names): the path of the public address, the app by its host name in the Home Assistant network (internal port 8099), the
     forwarded headers Family Quest reads from trusted proxies, WebSockets – and allow/deny for the home network only
     (whoever reaches the app is then only stopped by the PIN of the profiles)."""
+    file, default_path = nginx_names(fq.settings)
     url = fq.db.get_setting("public_url") or ""
     path = urlsplit(url).path if url else ""
     if not path or path == "/":
-        path = "/familyquest/"
+        path = default_path
     prefix = path.rstrip("/")
     target = f"{acc['hostname']}:{INTERNAL_PORT}" if acc.get("hostname") else (
         f"{acc['ips'][0]}:{acc.get('port') or INTERNAL_PORT}" if acc.get("ips") else f"127.0.0.1:{INTERNAL_PORT}")
@@ -159,7 +171,8 @@ def nginx_snippet(fq, acc: dict) -> dict:
              "    proxy_buffering off;",
              "    client_max_body_size 512m;",
              "}", ""]
-    return {"text": "\n".join(lines), "path": path, "target": target, "networks": nets, "file": NGINX_FILE}
+    return {"text": "\n".join(lines), "path": path, "target": target, "networks": nets, "file": file,
+            "default_path": default_path}
 
 
 _PANEL: dict = {}
