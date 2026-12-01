@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2-beta.14
+
+- Link for tablets: «Public address» is now called «App URL»; after saving it the Family Quest App link (QR dialog) uses it at once - no restart needed
+
 ## 1.2.2-beta.13
 
 - NGINX help: stable, beta and dev each get their own file in /share and default path (/familyquest/, /familyquest-beta/, /familyquest-dev/) - they run in parallel
