@@ -71,3 +71,30 @@ def test_publish_refuses_uncommitted_app_changes(monkeypatch, tmp_path):
     with pytest.raises(SystemExit, match="uncommitted"):
         pb.publish("family_quest_beta", "Family Quest Beta", "BETA", 8098, tmp_path, "9.9.9-beta.1", ["x"])
     assert not (tmp_path / "family_quest_beta").exists()
+
+
+@pytest.mark.parametrize("tool,slug,port", [("publish_beta", "family_quest_beta", 8098), ("publish_dev", "family_quest_dev", 8097)])
+def test_publish_keeps_the_supervisor_role(monkeypatch, tmp_path, tool, slug, port):
+    """Beta and dev are written from family_quest/config.yaml: they keep hassio_role: manager (HTTPS setup of the
+    NGINX app) and get their own name, slug and port (in a copy of the repository – nothing real is touched)."""
+    real = TOOLS.parent / "family_quest"
+    (tmp_path / "family_quest").mkdir()
+    for f in ("config.yaml", "CHANGELOG.md"):
+        (tmp_path / "family_quest" / f).write_text((real / f).read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / "family_quest" / "app").mkdir()
+    (tmp_path / "family_quest" / "app" / "run.txt").write_text("x")
+    icons = tmp_path / "icons"
+    icons.mkdir()
+    for f in ("icon.png", "logo.png"):
+        (icons / f).write_bytes(b"png")
+    pb = _load("publish_beta")
+    monkeypatch.setattr(pb, "ROOT", tmp_path)
+
+    def run(cmd, **kw):
+        out = "family_quest/config.yaml\0family_quest/CHANGELOG.md\0family_quest/app/run.txt\0" if "ls-files" in cmd else ""
+        return types.SimpleNamespace(stdout=out.encode() if "text" not in kw else out)
+    monkeypatch.setattr(pb.subprocess, "run", run)
+    pb.publish(slug, "X", "T", port, icons, "9.9.9-x.1", ["x"], channel="dev" if "dev" in slug else "")
+    cfg = (tmp_path / slug / "config.yaml").read_text(encoding="utf-8")
+    assert "\nhassio_role: manager\n" in cfg and f"\nslug: {slug}\n" in cfg and f"8099/tcp: {port}" in cfg
+    assert "\nhassio_role: manager\n" in (real / "config.yaml").read_text(encoding="utf-8")

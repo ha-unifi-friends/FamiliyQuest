@@ -3,7 +3,11 @@ home network (http://<HA-IP>:<port>/) or the public address the parents set (e.g
 behind the NGINX app of Home Assistant) – and the NGINX help for that (nginx_snippet)."""
 from __future__ import annotations
 
+import asyncio
+import fnmatch
 import ipaddress
+import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -207,3 +211,332 @@ async def update_info(s) -> dict:
             return {}
     return {"version": info.get("version"), "latest": info.get("version_latest"),
             "update": bool(info.get("update_available"))}
+
+
+# ---------------------------------------------------------------- the NGINX app: status, automatic setup, undo
+# Only through the Supervisor API, only the NGINX app (core_nginx_proxy) and only its option customize.active – never
+# domain, certificate, key, Cloudflare or HSTS, never another app. Reading works with the normal role of the app,
+# changing needs hassio_role: manager (config.yaml) – without it the Supervisor answers 403.
+log = logging.getLogger("familyquest.netinfo")
+
+NGINX_SLUG = "core_nginx_proxy"
+NGINX_LINK = f"/hassio/addon/{NGINX_SLUG}/info"          # the NGINX app in Home Assistant (install / configure)
+NGINX_HOST = "core-nginx-proxy"                          # its name in the Home Assistant network (slug, - for _)
+NGINX_MARK = "# Family Quest behind the NGINX app of Home Assistant"   # first line of our block: the file is ours
+UNDO_KEY = "nginx_undo"                                  # {"active": <customize.active before>} while «Undo» is possible
+_TRANSPORT = None                                        # tests: an httpx.MockTransport for Supervisor and probes
+_SLEEP = asyncio.sleep                                   # tests: no waiting
+WAIT_START = 30                                          # seconds the NGINX app may take to start after a restart
+
+
+class SupervisorError(Exception):
+    """The Supervisor refused or did not answer: kind «forbidden» (no manager role), «unavailable» or «error»."""
+
+    def __init__(self, kind: str, message: str = ""):
+        super().__init__(message or kind)
+        self.kind = kind
+        self.message = message
+
+
+def supervisor_message(e: SupervisorError) -> str:
+    if e.kind == "forbidden":
+        return _t("The app needs the manager role – update the app")
+    if e.kind == "unavailable":
+        return _t("The Supervisor of Home Assistant cannot be reached")
+    return _t("The Supervisor refused: {0}").replace("{0}", e.message or "?")
+
+
+def _supervisor(s, timeout: float = 10) -> httpx.AsyncClient:
+    if not s.ha_token:
+        raise SupervisorError("unavailable")
+    return httpx.AsyncClient(base_url=os.environ.get("FQ_SUPERVISOR_URL", "http://supervisor"), timeout=timeout,
+                             headers={"Authorization": f"Bearer {s.ha_token}"}, transport=_TRANSPORT, trust_env=False)
+
+
+async def _sup(c: httpx.AsyncClient, method: str, path: str, body: dict | None = None) -> dict:
+    try:
+        r = await c.request(method, path, json=body)
+    except httpx.HTTPError:
+        raise SupervisorError("unavailable") from None
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    if r.status_code in (401, 403):
+        raise SupervisorError("forbidden", str(data.get("message") or ""))
+    if r.status_code >= 400 or data.get("result") == "error":
+        raise SupervisorError("error", str(data.get("message") or f"HTTP {r.status_code}"))
+    return data.get("data") if isinstance(data.get("data"), dict) else {}
+
+
+async def _nginx_info(c: httpx.AsyncClient) -> dict | None:
+    """The NGINX app's info, None when it is not installed (the Supervisor answers 400/404 or without a version)."""
+    try:
+        info = await _sup(c, "GET", f"/addons/{NGINX_SLUG}/info")
+    except SupervisorError as e:
+        if e.kind == "error":            # «Addon is not installed» / unknown app
+            return None
+        raise
+    if not info.get("version") or info.get("installed") is False:
+        return None
+    return info
+
+
+def _is_https_app(url: str) -> bool:
+    p = urlsplit(url or "")
+    return p.scheme == "https" and bool(p.hostname) and not re.search(r"(^|\.)nabu\.casa\.?$", p.hostname or "", re.I)
+
+
+def classify_probe(status: int | None, body: bytes | str | None, ctype: str = "", version: str | None = None) -> dict:
+    """What an answer of <App URL>api/info tells: ok (Family Quest answers – this one), active (NGINX handles the path
+    and refuses this address: its allow/deny – the app is not in the home network), not_active (Home Assistant, 404,
+    another page: the block is not in use), unreachable (no answer at all)."""
+    if status is None:
+        return {"state": "unreachable", "status": None}
+    if status == 200 and "json" in (ctype or "").lower():
+        try:
+            d = json.loads(body or b"")
+        except ValueError:
+            d = None
+        if isinstance(d, dict) and "version" in d and "setup_needed" in d:
+            if version is None or d.get("version") == version:
+                return {"state": "ok", "status": 200}
+            return {"state": "not_active", "status": 200, "other": str(d.get("version"))}   # another Family Quest answers
+    if status == 403:
+        return {"state": "active", "status": 403}
+    return {"state": "not_active", "status": status}
+
+
+async def _probe(url: str, version: str | None, host: str | None = None, sni: str | None = None) -> dict:
+    """GET <url>api/info, short, no redirects. With `host`: through the Home Assistant network to the NGINX app itself
+    (core-nginx-proxy:443, Host and TLS name = the domain – its certificate is checked for the domain)."""
+    target = url + "api/info"
+    kw: dict = {}
+    if host:
+        p = urlsplit(url)
+        target = f"https://{host}{p.path}api/info"
+        kw = {"headers": {"Host": p.netloc}, "extensions": {"sni_hostname": sni or p.hostname}}
+    try:
+        async with httpx.AsyncClient(timeout=4, follow_redirects=False, transport=_TRANSPORT, trust_env=False) as c:
+            r = await c.get(target, **kw)
+            return {**classify_probe(r.status_code, r.content[:20000], r.headers.get("content-type", ""), version),
+                    "url": url + "api/info"}
+    except (httpx.HTTPError, OSError, ValueError) as e:
+        return {"state": "unreachable", "status": None, "url": url + "api/info", "error": type(e).__name__}
+
+
+async def probe(fq) -> dict:
+    """The test of the App URL: from the app to the address (as a phone would), and – when that finds nothing – through
+    the Home Assistant network straight to the NGINX app (the own domain is often not reachable from inside)."""
+    url = fq.db.get_setting("public_url") or ""
+    if not url:
+        return {"state": "none"}
+    ver = fq.settings.version
+    out = await _probe(url, ver)
+    if out["state"] == "unreachable" and _is_https_app(url):
+        inner = await _probe(url, ver, host=NGINX_HOST)
+        out["internal"] = inner
+        if inner["state"] != "unreachable":
+            out = {**inner, "via": "internal", "internal": dict(inner), "public": "unreachable"}
+    return out
+
+
+def _file_state(fq, acc: dict) -> dict:
+    out = nginx_snippet(fq, acc)
+    folder = share_dir(fq.settings)
+    f = folder / out["file"]
+    text = _read(f) if f.is_file() else None
+    return {"snippet": out, "share": str(folder), "file": out["file"], "file_exists": f.is_file(),
+            "file_current": text == out["text"], "file_ours": bool(text and text.startswith(NGINX_MARK))}
+
+
+def _read(f: Path) -> str | None:
+    try:
+        return f.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+class FileRefused(Exception):
+    """Writing the NGINX file is not possible (code 400) or needs overwrite (code 409)."""
+
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def write_snippet(fq, out: dict, overwrite: bool) -> dict:
+    """Writes the block (nginx_snippet) to its file in /share – an existing different file only with overwrite, never
+    a symlink or another kind of file; atomic (tmp + replace)."""
+    folder = share_dir(fq.settings)
+    f = folder / out["file"]
+    if not folder.is_dir():
+        raise FileRefused(400, _t("The /share folder of Home Assistant is not available"))
+    if f.is_symlink() or (f.exists() and not f.is_file()):
+        raise FileRefused(400, _t("The file cannot be written"))
+    if f.is_file():
+        if _read(f) == out["text"]:
+            return {"ok": True, "path": str(f), "written": False}
+        if not overwrite:
+            raise FileRefused(409, _t("The file exists already – overwrite it?"))
+    tmp = folder / (out["file"] + ".tmp")
+    try:
+        tmp.unlink(missing_ok=True)
+        tmp.write_text(out["text"], encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise FileRefused(400, _t("The file cannot be written")) from None
+    return {"ok": True, "path": str(f), "written": True}
+
+
+def _default_matches(default: str, file: str) -> bool:
+    """Does customize.default of the NGINX app include our file (it is a glob in /share, e.g. nginx_proxy_default*.conf)?"""
+    return any(fnmatch.fnmatchcase(file, g.strip().removeprefix("/share/")) for g in str(default or "").split() if g.strip())
+
+
+async def nginx_status(fq, with_probe: bool = True) -> dict:
+    """Everything the HTTPS setup shows: the App URL, our file in /share, the NGINX app (installed, running, version,
+    domain, customize) and the test of the address. Never changes anything."""
+    s = fq.settings
+    url = fq.db.get_setting("public_url") or ""
+    host = (urlsplit(url).hostname or "").lower()
+    acc = await home_access(s)
+    fs = _file_state(fq, acc)
+    out = {"public_url": url, "host": host, "https": _is_https_app(url), "nabu": bool(re.search(r"(^|\.)nabu\.casa\.?$", host)),
+           "file": fs["file"], "share": fs["share"], "file_exists": fs["file_exists"], "file_current": fs["file_current"],
+           "file_ours": fs["file_ours"], "path": fs["snippet"]["path"], "addon_link": NGINX_LINK,
+           "installed": None, "running": False, "state": None, "version": None, "domain": "", "domain_matches": None,
+           "customize_active": None, "customize_default": "", "default_matches": None,
+           "undo": fq.db.get_setting(UNDO_KEY) is not None, "error": None, "message": ""}
+    try:
+        async with _supervisor(s) as c:
+            info = await _nginx_info(c)
+    except SupervisorError as e:
+        out.update(error=e.kind, message=supervisor_message(e))
+        info = None
+    if info is not None:
+        opt = info.get("options") if isinstance(info.get("options"), dict) else {}
+        cust = opt.get("customize") if isinstance(opt.get("customize"), dict) else {}
+        domain = str(opt.get("domain") or "").strip().lower().rstrip(".")
+        out.update(installed=True, state=info.get("state"), running=info.get("state") == "started",
+                   version=info.get("version"), domain=domain, domain_matches=bool(domain) and domain == host.rstrip("."),
+                   customize_active=bool(cust.get("active")), customize_default=str(cust.get("default") or ""),
+                   default_matches=_default_matches(str(cust.get("default") or ""), fs["file"]))
+    elif out["error"] is None:
+        out["installed"] = False
+    out["probe"] = await probe(fq) if with_probe and url else {"state": "none"}
+    out["test"] = out["probe"].get("state")
+    out["ready"] = out["test"] in ("ok", "active")
+    # the block is set up but the App URL changed since: «Update HTTPS» rewrites the file and restarts
+    out["needs_update"] = bool(out["https"] and fs["file_ours"] and not fs["file_current"])
+    return out
+
+
+async def _wait_started(c: httpx.AsyncClient) -> str | None:
+    state = None
+    for _ in range(WAIT_START):
+        info = await _nginx_info(c) or {}
+        state = info.get("state")
+        if state == "started":
+            return state
+        await _SLEEP(1)
+    return state
+
+
+async def _restart(c: httpx.AsyncClient, state: str | None) -> str | None:
+    """Restart the NGINX app (start it when it is stopped) and wait until it runs (at most about WAIT_START seconds)."""
+    await _sup(c, "POST", f"/addons/{NGINX_SLUG}/{'restart' if state == 'started' else 'start'}")
+    return await _wait_started(c)
+
+
+async def _probe_after_start(fq) -> dict:
+    """NGINX needs a moment after «started»: a few tries until the address answers."""
+    res = await probe(fq)
+    for _ in range(3):
+        if res.get("state") in ("ok", "active"):
+            break
+        await _SLEEP(2)
+        res = await probe(fq)
+    return res
+
+
+async def nginx_setup(fq, overwrite: bool = False, who: str = "") -> dict:
+    """HTTPS through the NGINX app in one go – only after the parents confirmed (the API checks confirm):
+    (a) our block into /share (a different file only with overwrite), (b) customize.active on – the full options, only
+    this one value changed, the value before kept for «Undo», (c) customize.default not touched (a warning when it
+    does not include our file), (d) restart the NGINX app (start when stopped) – whenever something changed, or the
+    test does not find the block yet, (e) wait until it runs, then test the App URL.
+    Raises SupervisorError / FileRefused; returns the steps with their result."""
+    url = fq.db.get_setting("public_url") or ""
+    if not _is_https_app(url):
+        raise FileRefused(400, _t("First save an https App URL (not Nabu Casa)"))
+    s = fq.settings
+    steps: dict = {}
+    async with _supervisor(s, timeout=90) as c:
+        info = await _nginx_info(c)
+        if info is None:
+            return {"ok": False, "result": "not_installed", "addon_link": NGINX_LINK, "steps": steps}
+        acc = await home_access(s)
+        out = nginx_snippet(fq, acc)
+        w = await asyncio.to_thread(write_snippet, fq, out, overwrite)          # (a) – 409 before NGINX is touched
+        steps["file"] = {"ok": True, "changed": w["written"], "path": w["path"]}
+        if w["written"]:
+            log.info("HTTPS setup (%s): wrote %s", who or "parent", w["path"])
+        opt = dict(info.get("options") or {})
+        cust = dict(opt.get("customize") or {})
+        changed = w["written"]
+        if not cust.get("active"):                                              # (b)
+            prev = cust.get("active", False)
+            new = {**opt, "customize": {"default": "nginx_proxy_default*.conf", "servers": "nginx_proxy/*.conf", **cust, "active": True}}
+            await _sup(c, "POST", f"/addons/{NGINX_SLUG}/options", {"options": new})
+            await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, {"active": bool(prev)})
+            log.info("HTTPS setup (%s): NGINX app customize.active %s → true", who or "parent", prev)
+            steps["active"] = {"ok": True, "changed": True}
+            cust["active"] = True
+            changed = True
+        else:
+            steps["active"] = {"ok": True, "changed": False}
+        default = str(cust.get("default") or "nginx_proxy_default*.conf")      # (c) never changed
+        steps["default"] = {"ok": _default_matches(default, out["file"]), "value": default,
+                            "want": "nginx_proxy_default*.conf"}
+        domain = str(opt.get("domain") or "").strip().lower().rstrip(".")
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        steps["domain"] = {"ok": bool(domain) and domain == host, "value": domain, "want": host}
+        state = info.get("state")
+        must = changed or state != "started"
+        if not must:
+            before = await probe(fq)
+            must = before.get("state") not in ("ok", "active")
+        if must:                                                                 # (d) + (e)
+            state = await _restart(c, state)
+            log.info("HTTPS setup (%s): NGINX app restarted (%s)", who or "parent", state)
+        steps["restart"] = {"ok": state == "started", "changed": must, "state": state}
+    res = await _probe_after_start(fq) if state == "started" else await probe(fq)
+    steps["test"] = {"ok": res.get("state") in ("ok", "active"), **res}
+    ok = all(st.get("ok") for st in steps.values())
+    return {"ok": ok, "result": "ok" if ok else "incomplete", "steps": steps, "probe": res}
+
+
+async def nginx_undo(fq, who: str = "") -> dict:
+    """«Undo»: customize.active of the NGINX app back to what it was before the setup (full options, only this value),
+    restart the NGINX app. Our file in /share stays (without customize it is not read)."""
+    prev = fq.db.get_setting(UNDO_KEY)
+    if not isinstance(prev, dict):
+        raise FileRefused(400, _t("Nothing to undo"))
+    async with _supervisor(fq.settings, timeout=90) as c:
+        info = await _nginx_info(c)
+        if info is None:
+            await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, None)
+            return {"ok": True, "result": "not_installed", "addon_link": NGINX_LINK}
+        opt = dict(info.get("options") or {})
+        cust = dict(opt.get("customize") or {})
+        if bool(cust.get("active")) != bool(prev.get("active")):
+            await _sup(c, "POST", f"/addons/{NGINX_SLUG}/options",
+                       {"options": {**opt, "customize": {**cust, "active": bool(prev.get("active"))}}})
+            log.info("HTTPS undo (%s): NGINX app customize.active → %s", who or "parent", bool(prev.get("active")))
+        state = await _restart(c, info.get("state"))
+        log.info("HTTPS undo (%s): NGINX app restarted (%s)", who or "parent", state)
+    await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, None)
+    return {"ok": state == "started", "result": "undone", "state": state}

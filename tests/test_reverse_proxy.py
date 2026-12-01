@@ -337,3 +337,265 @@ def test_nabu_casa_warning():
 def test_settings_are_environment_values():
     for k in ("public_url", "trusted_proxies"):
         assert k in DEFAULT_SETTINGS and backup.setting_kind(k, None) == backup.ENV
+
+
+# ---------------------------------------------------------------- HTTPS setup through the Supervisor (NGINX app)
+import copy  # noqa: E402
+import json as _json  # noqa: E402
+
+import httpx  # noqa: E402
+
+NGINX_OPTIONS = {"domain": "ha.example.org", "certfile": "fullchain.pem", "keyfile": "privkey.pem", "hsts": "max-age=31536000",
+                 "cloudflare": False, "real_ip_from": [],
+                 "customize": {"active": False, "default": "nginx_proxy_default*.conf", "servers": "nginx_proxy/*.conf"}}
+
+
+class FakeSupervisor:
+    """The Supervisor API and the App URL, as an httpx.MockTransport: the NGINX app's info/options/restart/start, and
+    <App URL>api/info answering as NGINX would (`site`: before / after the block is active)."""
+
+    def __init__(self, installed=True, state="started", options=None, role="manager", site_before=None, site_after=None,
+                 internal=None):
+        self.installed, self.state, self.role = installed, state, role
+        self.options = copy.deepcopy(options or NGINX_OPTIONS)
+        self.calls: list[tuple[str, str, object]] = []
+        self.site_before = site_before or (404, "text/html", "<html>Home Assistant</html>")
+        self.site_after = site_after or (403, "text/html", "<html>403 Forbidden</html>")
+        self.internal = internal
+        self.restarted = False
+
+    def site(self):
+        return self.site_after if self.restarted and self.options["customize"]["active"] else self.site_before
+
+    def __call__(self, req: httpx.Request) -> httpx.Response:
+        body = _json.loads(req.content) if req.content else None
+        self.calls.append((req.method, req.url.host + req.url.path, body))
+        if req.url.host == "supervisor":
+            if req.url.path == "/addons/self/info":
+                return httpx.Response(200, json={"result": "ok", "data": {}})
+            if req.url.path == "/addons/core_nginx_proxy/info":
+                if not self.installed:
+                    return httpx.Response(400, json={"result": "error", "message": "Addon is not installed"})
+                return httpx.Response(200, json={"result": "ok", "data": {
+                    "version": "3.11.0", "state": self.state, "options": copy.deepcopy(self.options)}})
+            if req.method == "POST" and self.role != "manager":
+                return httpx.Response(403, json={"result": "error", "message": "Forbidden"})
+            if req.url.path == "/addons/core_nginx_proxy/options":
+                self.options = body["options"]
+                return httpx.Response(200, json={"result": "ok", "data": {}})
+            if req.url.path in ("/addons/core_nginx_proxy/restart", "/addons/core_nginx_proxy/start"):
+                self.state, self.restarted = "started", True
+                return httpx.Response(200, json={"result": "ok", "data": {}})
+            return httpx.Response(404, json={"result": "error", "message": "?"})
+        if req.url.host == "core-nginx-proxy":
+            self.last_internal = req
+            if self.internal is None:
+                raise httpx.ConnectError("no route")
+            st, ct, txt = self.internal
+            return httpx.Response(st, headers={"content-type": ct}, text=txt)
+        if req.url.host == "ha.example.org":
+            st, ct, txt = self.site()
+            if st is None:
+                raise httpx.ConnectError("unreachable")
+            return httpx.Response(st, headers={"content-type": ct}, text=txt)
+        raise httpx.ConnectError("unknown host")
+
+
+@pytest.fixture
+def sup(client, monkeypatch, tmp_path):
+    share = tmp_path / "share_n"
+    share.mkdir()
+    client.app.state.fq.settings.share_dir = share
+    client.app.state.fq.settings.ha_token = "dummy"
+    monkeypatch.delenv("FQ_SHARE_DIR", raising=False)
+    monkeypatch.delenv("FQ_SUPERVISOR_URL", raising=False)
+    _fake_access(monkeypatch)
+
+    async def no_wait(_s):
+        return None
+    monkeypatch.setattr(netinfo, "_SLEEP", no_wait)
+    fake = FakeSupervisor()
+    monkeypatch.setattr(netinfo, "_TRANSPORT", httpx.MockTransport(fake))
+    yield fake
+    client.app.state.fq.settings.ha_token = None
+
+
+def _https(client, ph, url="https://ha.example.org/familyquest/"):
+    assert client.put("/api/parent/public-access", json={"public_url": url}, headers=ph).status_code == 200
+
+
+def test_nginx_status_not_installed(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    sup.installed = False
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["installed"] is False and d["addon_link"] == "/hassio/addon/core_nginx_proxy/info" and d["error"] is None
+    r = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert r["result"] == "not_installed" and r["addon_link"] == "/hassio/addon/core_nginx_proxy/info"
+    assert not [c for c in sup.calls if c[0] == "POST"]
+
+
+def test_nginx_status_inactive_and_active(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["installed"] and d["running"] and d["version"] == "3.11.0" and d["https"] and not d["nabu"]
+    assert d["customize_active"] is False and d["default_matches"] and d["domain_matches"]
+    assert d["file_exists"] is False and d["test"] == "not_active" and not d["ready"] and not d["undo"]
+    # set up by hand: active, our file, NGINX answers 403 (the app is not in the home network)
+    sup.options["customize"]["active"] = True
+    sup.restarted = True
+    assert client.post("/api/parent/nginx-snippet", json={}, headers=ph).json()["written"]
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["customize_active"] and d["file_exists"] and d["file_current"] and d["file_ours"]
+    assert d["test"] == "active" and d["ready"] and not d["needs_update"]
+    # the App URL changes later: «Update HTTPS»
+    _https(client, ph, "https://ha.example.org/fq2/")
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["needs_update"] is True
+
+
+def test_nginx_status_default_and_domain_mismatch(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph, "https://other.example.org/familyquest/")
+    sup.options["customize"]["default"] = "my_own.conf"
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["default_matches"] is False and d["customize_default"] == "my_own.conf"
+    assert d["domain_matches"] is False and d["domain"] == "ha.example.org"
+
+
+def test_nginx_setup_needs_confirm(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    assert client.post("/api/parent/nginx-setup", json={}, headers=ph).status_code == 400
+    assert client.post("/api/parent/nginx-setup", json={"confirm": False}, headers=ph).status_code == 400
+    assert client.post("/api/parent/nginx-setup", json={"confirm": True, "domain": "x"}, headers=ph).status_code == 422
+    assert not [c for c in sup.calls if c[0] == "POST"]
+    assert not list(client.app.state.fq.settings.share_dir.iterdir())
+    # only for an https App URL, never Nabu Casa
+    _https(client, ph, "https://abc.ui.nabu.casa/familyquest/")
+    assert client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).status_code == 400
+    _https(client, ph, "http://192.168.1.10:8099/")
+    assert client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).status_code == 400
+
+
+def test_nginx_setup_full_options_restart_probe_and_undo(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    r = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["ok"] and d["result"] == "ok" and d["probe"]["state"] == "active"
+    assert set(d["steps"]) == {"file", "active", "default", "domain", "restart", "test"}
+    assert d["steps"]["file"]["changed"] and d["steps"]["active"]["changed"] and d["steps"]["restart"]["changed"]
+    posts = [c for c in sup.calls if c[0] == "POST"]
+    assert [p[1] for p in posts] == ["supervisor/addons/core_nginx_proxy/options", "supervisor/addons/core_nginx_proxy/restart"]
+    want = copy.deepcopy(NGINX_OPTIONS)
+    want["customize"]["active"] = True
+    assert posts[0][2] == {"options": want}                  # the FULL options, only customize.active changed
+    assert (client.app.state.fq.settings.share_dir / "nginx_proxy_default_familyquest.conf").is_file()
+    # the probe ran after the restart
+    order = [c[1] for c in sup.calls]
+    assert max(i for i, c in enumerate(order) if c.startswith("ha.example.org")) > order.index("supervisor/addons/core_nginx_proxy/restart")
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["undo"] is True
+    # again: nothing to change, the test finds it – no restart
+    sup.calls.clear()
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["ok"] and not d["steps"]["restart"]["changed"] and not [c for c in sup.calls if c[0] == "POST"]
+    # undo: customize.active back to false, restart
+    sup.calls.clear()
+    u = client.post("/api/parent/nginx-undo", headers=ph)
+    assert u.status_code == 200 and u.json()["result"] == "undone"
+    posts = [c for c in sup.calls if c[0] == "POST"]
+    assert posts[0][2] == {"options": NGINX_OPTIONS} and posts[1][1] == "supervisor/addons/core_nginx_proxy/restart"
+    assert sup.options == NGINX_OPTIONS
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["undo"] is False
+    assert client.post("/api/parent/nginx-undo", headers=ph).status_code == 400          # nothing to undo any more
+
+
+def test_nginx_setup_restarts_when_nothing_changed_but_not_active(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    sup.options["customize"]["active"] = True
+    assert client.post("/api/parent/nginx-snippet", json={}, headers=ph).json()["written"]     # file there, never restarted
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["steps"]["restart"]["changed"] and d["ok"]
+    assert [c[1] for c in sup.calls if c[0] == "POST"] == ["supervisor/addons/core_nginx_proxy/restart"]
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["undo"] is False   # active was not changed by us
+
+
+def test_nginx_setup_stopped_app_is_started(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    sup.state = "stopped"
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["ok"] and "supervisor/addons/core_nginx_proxy/start" in [c[1] for c in sup.calls]
+
+
+def test_nginx_setup_default_mismatch_is_a_warning(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    sup.options["customize"]["default"] = "mine.conf"
+    sup.site_after = sup.site_before                                     # our file is not included
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert not d["ok"] and d["steps"]["default"] == {"ok": False, "value": "mine.conf", "want": "nginx_proxy_default*.conf"}
+    assert sup.options["customize"]["default"] == "mine.conf"           # never changed
+
+
+def test_nginx_setup_existing_file_needs_overwrite(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    f = client.app.state.fq.settings.share_dir / "nginx_proxy_default_familyquest.conf"
+    f.write_text("# mine\n")
+    assert client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).status_code == 409
+    assert f.read_text() == "# mine\n" and not [c for c in sup.calls if c[0] == "POST"]
+    assert client.post("/api/parent/nginx-setup", json={"confirm": True, "overwrite": True}, headers=ph).json()["ok"]
+
+
+def test_nginx_setup_without_manager_role(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    sup.role = "default"
+    r = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    assert r.status_code == 403 and "manager role" in r.json()["detail"]
+    # reading still works – the manual way stays
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["installed"] is True
+
+
+def test_nginx_endpoints_parents_only(client, sup):
+    ph, mia, _ = setup_family(client)
+    _https(client, ph)
+    kid = client.post("/api/login", json={"profile_id": mia, "pin": "1111"}).json()["token"]
+    for hd in ({}, {"X-FQ-Token": kid}, {"X-FQ-Parent": kid}):
+        assert client.get("/api/parent/nginx-status", headers=hd).status_code in (401, 403)
+        assert client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=hd).status_code in (401, 403)
+        assert client.post("/api/parent/nginx-undo", headers=hd).status_code in (401, 403)
+    assert not [c for c in sup.calls if c[0] == "POST"]
+
+
+@pytest.mark.parametrize("status,ctype,body,state", [
+    (200, "application/json", '{"version": "dev", "setup_needed": false}', "ok"),
+    (200, "application/json", '{"version": "0.1", "setup_needed": false}', "not_active"),      # another Family Quest
+    (403, "text/html", "<html>403 Forbidden</html>", "active"),
+    (404, "text/html", "<html>404</html>", "not_active"),
+    (200, "text/html", "<html>Home Assistant</html>", "not_active"),
+    (200, "application/json", '{"message": "x"}', "not_active"),
+    (301, "text/html", "", "not_active"),
+    (None, "", "", "unreachable"),
+])
+def test_probe_classification(status, ctype, body, state):
+    assert netinfo.classify_probe(status, body.encode(), ctype, "dev")["state"] == state
+
+
+def test_probe_unreachable_and_internal_route(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    sup.site_before = (None, "", "")
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["test"] == "unreachable"
+    # the NGINX app inside the Home Assistant network answers for the domain (Host and TLS name)
+    sup.internal = (403, "text/html", "forbidden")
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["test"] == "active" and d["probe"]["via"] == "internal" and d["probe"]["public"] == "unreachable"
+    inner = [c for c in sup.calls if c[1].startswith("core-nginx-proxy")][-1]
+    assert inner[1] == "core-nginx-proxy/familyquest/api/info"
+    assert sup.last_internal.headers["host"] == "ha.example.org" and sup.last_internal.extensions["sni_hostname"] == "ha.example.org"
