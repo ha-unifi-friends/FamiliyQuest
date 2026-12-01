@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2-dev.14
+
+- App URL (was public address); the app link uses a newly saved app URL at once
+
 ## 1.2.2-dev.13
 
 - NGINX help per channel (own file and path), Nabu Casa hint and warning
