@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import ipaddress
 import json
 import math
 import os
@@ -1174,6 +1175,8 @@ def save_settings(body: dict[str, Any], request: Request, me: dict = Parent) -> 
         if guests and netfilter.allowed(ip, guests) and not (family and netfilter.allowed(ip, family)):
             raise HTTPException(400, _t("This would lock you out – your device ({0}) would only be a guest").replace("{0}", ip))
         body = {**body, **nets}
+    if "public_url" in body or "trusted_proxies" in body:      # the same checks as PUT /public-access
+        body = {**body, **_clean_public_access(fq, request, body)}
     if body.get("parent_ha_only"):
         u = ha_user(request)
         if not u or profile_settings(me).get("ha_user_id") != u["id"]:
@@ -1649,9 +1652,148 @@ def failed_logins(request: Request, days: int = 30, me: dict = Parent) -> list[d
 # ---------------------------------------------------------------- link for tablets (direct access, QR code)
 @router.get("/direct-access")
 async def direct_access(request: Request, me: dict = Parent) -> dict:
-    """Is direct access on, which host port is mapped to 8099 and which IP has Home Assistant (Supervisor API)."""
-    from ..netinfo import home_access
-    return await home_access(app_of(request).settings)
+    """Is direct access on, which host port is mapped to 8099 and which IP has Home Assistant (Supervisor API) – plus
+    the public address (reverse proxy), the trusted proxies, the address a trusted proxy reports for this request
+    (only a suggestion) and `base`: where links, QR codes and posters point to."""
+    from ..netinfo import app_base, home_access
+    fq = app_of(request)
+    acc = await home_access(fq.settings)
+    return {**acc, "public_url": fq.db.get_setting("public_url") or "", "trusted_proxies": fq.db.get_setting("trusted_proxies") or [],
+            "detected": _detected_public_url(request), "base": app_base(fq, acc), "via_proxy": _via_proxy(request)}
+
+
+def _via_proxy(request: Request) -> bool:
+    """This request comes through a reverse proxy the parents trust (not Home Assistant ingress)."""
+    host = request.client.host if request.client else ""
+    return host != INGRESS_IP and loginlog.from_trusted_proxy(request)
+
+
+def _detected_public_url(request: Request) -> str | None:
+    """The address a trusted reverse proxy reports (X-Forwarded-Proto / -Host / -Prefix) – only offered as a suggestion
+    in the settings, never used by itself; from any other client the headers are ignored."""
+    from ..netinfo import clean_public_url
+    if not _via_proxy(request):
+        return None
+    hd = request.headers
+    first = lambda v: (v or "").split(",")[0].strip()      # noqa: E731 – several proxies: the first one met the browser
+    proto = first(hd.get("x-forwarded-proto")) or "http"
+    host = first(hd.get("x-forwarded-host")) or hd.get("host") or ""
+    prefix = first(hd.get("x-forwarded-prefix"))
+    if not host:
+        return None
+    try:
+        return clean_public_url(f"{proto}://{host}/{prefix.strip('/')}") or None
+    except ValueError:
+        return None
+
+
+def _clean_public_access(fq, request: Request, body: dict) -> dict:
+    """public_url and trusted_proxies checked and normalised (400 with the reason). Trusted proxies that would make the
+    saving parent's own address one that may not open the parent area are refused (like the network lists)."""
+    from ..netinfo import clean_public_url
+    out = {}
+    if "public_url" in body:
+        if body["public_url"] is not None and not isinstance(body["public_url"], str):
+            raise HTTPException(400, _t("Address: e.g. https://ha.example.org/familyquest/"))
+        try:
+            out["public_url"] = clean_public_url(body["public_url"])
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+    if "trusted_proxies" in body:
+        v = body["trusted_proxies"]
+        if isinstance(v, str):
+            v = [x for x in re.split(r"[\s,;]+", v) if x]
+        if not isinstance(v, list) or len(v) > 50 or not all(isinstance(x, str) for x in v):
+            raise HTTPException(400, _t("Trusted proxies: a list of addresses or networks"))
+        try:
+            nets = netfilter.parse(v)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        for n in nets:                         # «every address» would let anybody claim any address
+            if "-" not in n and ipaddress.ip_network(n).prefixlen == 0:
+                raise HTTPException(400, _t("Not a network: {0}").replace("{0}", n))
+        host = request.client.host if request.client else ""
+        trusted = host == INGRESS_IP or (bool(nets) and netfilter.allowed(host, nets))
+        ip = loginlog.forwarded_ip(host, request.headers, nets) if trusted else host
+        if netfilter.check(fq, ip, "/api/parent/"):
+            raise HTTPException(400, _t("This would lock you out – your device ({0}) is not in these networks").replace("{0}", ip))
+        out["trusted_proxies"] = nets
+    return out
+
+
+class PublicAccessIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    public_url: Any = None
+    trusted_proxies: Any = None
+
+
+@router.put("/public-access")
+async def save_public_access(body: PublicAccessIn, request: Request, me: dict = Parent) -> dict:
+    """The public address of the app (links, QR codes, posters – e.g. https://ha.example.org/familyquest/ behind the NGINX
+    app; "" = automatic) and the reverse proxies whose forwarded address is read."""
+    fq = app_of(request)
+    data = {k: v for k, v in body.model_dump(exclude_unset=True).items()}
+    clean = _clean_public_access(fq, request, data)
+    def save():
+        for k, v in clean.items():
+            fq.db.set_setting(k, v)
+    await asyncio.to_thread(save)                         # never a write on the event loop
+    return await direct_access(request, me)
+
+
+@router.get("/nginx-snippet")
+async def nginx_snippet(request: Request, me: dict = Parent) -> dict:
+    """The location block for the NGINX app of Home Assistant – for copying, or written to /share (POST)."""
+    from ..netinfo import home_access, nginx_snippet as snippet, share_dir
+    fq = app_of(request)
+    out = snippet(fq, await home_access(fq.settings))
+    f = share_dir(fq.settings) / out["file"]
+    return {**out, "share": str(share_dir(fq.settings)), "exists": f.is_file(), "same": f.is_file() and _read(f) == out["text"]}
+
+
+def _read(f) -> str | None:
+    try:
+        return f.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+class SnippetIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    overwrite: bool = False
+
+
+@router.post("/nginx-snippet")
+async def write_nginx_snippet(body: SnippetIn, request: Request, me: dict = Parent) -> dict:
+    """Writes the block to /share/nginx_proxy_default_familyquest.conf (always this one file per channel, beta and dev
+    …_familyquest_beta.conf / _dev.conf – netinfo.nginx_names) – an existing different
+    file only with overwrite (409 first: the parents confirm a second time); never silently."""
+    from ..netinfo import home_access, nginx_snippet as snippet, share_dir
+    fq = app_of(request)
+    out = snippet(fq, await home_access(fq.settings))
+    folder = share_dir(fq.settings)
+    f = folder / out["file"]
+
+    def write() -> dict:
+        if not folder.is_dir():
+            raise HTTPException(400, _t("The /share folder of Home Assistant is not available"))
+        if f.is_symlink() or (f.exists() and not f.is_file()):
+            raise HTTPException(400, _t("The file cannot be written"))
+        if f.is_file():
+            if _read(f) == out["text"]:
+                return {"ok": True, "path": str(f), "written": False}
+            if not body.overwrite:
+                raise HTTPException(409, _t("The file exists already – overwrite it?"))
+        tmp = folder / (out["file"] + ".tmp")
+        try:
+            tmp.unlink(missing_ok=True)
+            tmp.write_text(out["text"], encoding="utf-8")
+            os.replace(tmp, f)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(400, _t("The file cannot be written")) from None
+        return {"ok": True, "path": str(f), "written": True}
+    return await asyncio.to_thread(write)
 
 
 # ---------------------------------------------------------------- Home Assistant / Family Planer

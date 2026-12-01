@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.2-dev.13
+
+- NGINX help per channel (own file and path), Nabu Casa hint and warning
+
+## 1.2.2-dev.12
+
+- HTTPS / reverse proxy: public address, trusted proxies, sub-path, NGINX help
+
 ## 1.2.2-dev.11
 
 - Fix: a family quiz with only one language showed an empty page after Start

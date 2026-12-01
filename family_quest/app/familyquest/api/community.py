@@ -2825,7 +2825,13 @@ async def guests_invite(body: InviteIn, request: Request, prof: dict = Gamer) ->
 
 
 def _with_wifi(fq, out: dict) -> dict:
-    """The dialog «Invite guests» also shows the guest Wi-Fi QR code (api/kid.py guest-wifi-qr) when it is set up."""
+    """The dialog «Invite guests» also shows the guest Wi-Fi QR code (api/kid.py guest-wifi-qr) when it is set up –
+    and the address the invitation points to (access.base: the public address the parents set, else the direct access)."""
+    from ..netinfo import app_base
+    if isinstance(out.get("access"), dict):
+        out["access"]["base"] = app_base(fq, out["access"])
+        for k in ("hostname", "networks"):                  # the NGINX help's details: only for the parents
+            out["access"].pop(k, None)
     if fq.db.get_setting("guest_wifi_qr"):
         out["wifi"] = True
     return out
