@@ -124,7 +124,7 @@ function isNabuCasa(v) {
 }
 
 function linkSection() {
-  const pub = h("input", { type: "url", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("Public address") });
+  const pub = h("input", { type: "url", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("App URL") });
   const proxies = h("input", { type: "text", spellcheck: false, autocomplete: "off", translate: "no", placeholder: "172.30.32.0/23", "aria-label": T("Trusted proxies") });
   const qr = h("div.qr-box"), warn = h("div"), shown = h("p.small.link-now", { translate: "no" }), msg = h("p.small.bad", { role: "alert", hidden: true });
   const autoHint = h("span.hint"), detected = h("div.row.wrap.small", { hidden: true }), proxyTip = h("div.row.wrap.small");
@@ -162,7 +162,9 @@ function linkSection() {
     } }, "+ 172.30.32.0/23"), h("span.muted", T("(Home Assistant network, NGINX app)"))]));
   };
   const save = async body => {
-    try { show(await call("parent/public-access", { method: "PUT", body })); toast(T("Saved"), "good"); if (help.open) loadHelp(); }
+    try { const d = await call("parent/public-access", { method: "PUT", body }); show(d); toast(T("Saved"), "good");
+      if (P.appLink || (P.info && P.info.via_ha)) P.appLink = { ...(P.appLink || {}), public_url: d.public_url || null };   // the ⭐ app link (QR dialog) at once – no restart
+      if (help.open) loadHelp(); }
     catch (e) { msg.hidden = false; msg.textContent = e.message; }
   };
   pub.addEventListener("input", draw);
@@ -199,10 +201,10 @@ function linkSection() {
     helpBody.replaceChildren(
       h("p.warn-text", "⚠️ ", T("Whoever reaches Family Quest directly is only stopped by the PIN of the profiles. Only let your home network in (allow / deny in the block) and never open it to the internet without that.")),
       h("ol.small.nginx-steps",
-        h("li", T("Save the public address above (e.g. https://ha.example.org/familyquest/) and add 172.30.32.0/23 to the trusted proxies.")),
+        h("li", T("Save the app URL above (e.g. https://ha.example.org/familyquest/) and add 172.30.32.0/23 to the trusted proxies.")),
         h("li", I18N.tr(T("Put this block into the file {0} – copy it, or let Family Quest write it.")).replace("{0}", "/share/" + sn.file)),
         h("li", T("In Home Assistant open the NGINX app › Configuration and set customize › active to true (default: nginx_proxy_default*.conf).")),
-        h("li", T("Restart the NGINX app – then open the public address."))),
+        h("li", T("Restart the NGINX app – then open the app URL."))),
       h("pre.example.nginx-conf", { translate: "no", tabindex: 0 }, sn.text),
       h("div.row.wrap",
         h("button.btn.small", { type: "button", onclick: async () => {
@@ -219,7 +221,7 @@ function linkSection() {
     warn,
     h("div.qr-row", qr, h("div.grow.link-form",
       shown,
-      h("label.field", h("span", T("Public address"), fieldInfo(T("Optional, e.g. https://ha.example.org/familyquest/ behind the NGINX app of Home Assistant. The QR code, the poster, guest invitations and the kiosk link then use it."))), pub, autoHint),
+      h("label.field", h("span", T("App URL"), fieldInfo(T("Optional, e.g. https://ha.example.org/familyquest/ behind the NGINX app of Home Assistant. The QR code, the poster, guest invitations and the kiosk link then use it."))), pub, autoHint),
       nabu, detected, msg,
       h("label.field", h("span", T("Trusted proxies"), fieldInfo(T("Needed behind NGINX for the right addresses of the devices (network filter, login log): Family Quest reads X-Forwarded-For only from these addresses – from nobody else. For the NGINX app of Home Assistant: 172.30.32.0/23."))), proxies),
       proxyTip,

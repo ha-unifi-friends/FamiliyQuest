@@ -231,7 +231,8 @@ function appLinkDialog(href) {
 function appLinkAttrs({ dialog = false } = {}) {
   if (dialog) {
     const a = appLinkAttrs();
-    return { ...a, onclick: e => { if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return; e.preventDefault(); appLinkDialog(a.href); } };
+    return { ...a, onclick: e => { const now = appLinkAttrs().href; e.currentTarget.href = now;    // read anew: the app URL may have just been saved
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) return; e.preventDefault(); appLinkDialog(now); } };
   }
   const base = { rel: "noopener", translate: "no" };
   if (!P.info || !P.info.via_ha) return { ...base, href: "app", target: "_blank" };
