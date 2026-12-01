@@ -221,10 +221,11 @@ def test_own_photos_for_pairs(client, settings):
 def test_direct_access_info(client):
     ph, _, _ = setup_family(client)
     d = client.get("/api/parent/direct-access", headers=ph).json()
-    assert d == {"enabled": False, "port": None, "default_port": 8099, "ips": []}
+    assert d == {"enabled": False, "port": None, "default_port": 8099, "ips": [], "networks": [], "hostname": None,
+                 "public_url": "", "trusted_proxies": [], "detected": None, "base": None, "via_proxy": False}
     assert client.get("/shared/qrcode.js").status_code == 200
     # without login: where the parent area in Home Assistant links the app to (no direct access → no port)
-    assert client.get("/api/app-link").json() == {"port": None, "ips": []}
+    assert client.get("/api/app-link").json() == {"port": None, "ips": [], "public_url": None}
 
 
 def test_picture_pin_for_children(client):

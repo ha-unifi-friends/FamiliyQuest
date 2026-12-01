@@ -168,6 +168,8 @@ SETTINGS: dict[str, str] = {
     "ha_app_login_url": ENV,                           # Home Assistant address for «Sign in with Home Assistant»
     "ha_integration": ENV,                             # token hash and instance of the HA integration
     "ha_integration_poll": ENV,
+    "public_url": ENV,                                 # the public address of this installation (reverse proxy, QR codes)
+    "trusted_proxies": ENV,                            # the reverse proxies in front of this installation
     "last_backup": ENV,                                # «Last backup» of this installation
 }
 # parts of a setting that belong to the installation (the rest of the setting follows its kind)

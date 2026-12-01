@@ -6,6 +6,14 @@
   families and other non-commercial use (also on your own Home Assistant or server), commercial use and hosting for
   others only with a separate license; every version becomes open source (MPL 2.0) four years after its release.
   Versions up to 1.2.1 stay MIT. Nothing changes for families.
+- **HTTPS behind a reverse proxy:** Family Quest works behind the NGINX app of Home Assistant under a sub-path (e.g.
+  `https://ha.example.org/familyquest/`). Parent area › Settings › «Link for tablets and phones» has a **public
+  address** – the QR code, the poster, guest invitations, the kiosk link and «Family Quest App» use it – and **trusted
+  proxies**: only from these the forwarded client address (`X-Forwarded-For` / `X-Real-IP`, the right-most address that
+  is not a proxy) is read, so the network filter, guest networks and login log see the real device. New: the help
+  «🔒 Over HTTPS (NGINX app)» with the ready NGINX block (copy, or write it to `/share` after a confirmation, never
+  silently overwriting) and the hint to let only the home network in – direct access is only protected by the
+  profile PINs.
 
 ## 1.2.1.1
 
