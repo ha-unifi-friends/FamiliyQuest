@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.2-beta.15
+
+- HTTPS set up automatically: after saving an https App URL a dialog shows a checklist and, with one confirmation, writes the NGINX block, switches on the custom configuration of the NGINX app, restarts it and tests the address - with Undo
+- Banner in Link for tablets shows whether HTTPS is active, not set up yet or needs an update
+- The app now has the Supervisor role manager (needed to configure and restart the NGINX app on request)
+
 ## 1.2.2-beta.14
 
 - Link for tablets: «Public address» is now called «App URL»; after saving it the Family Quest App link (QR dialog) uses it at once - no restart needed
