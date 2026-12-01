@@ -14,6 +14,14 @@
   «🔒 Over HTTPS (NGINX app)» with the ready NGINX block (copy, or write it to `/share` after a confirmation, never
   silently overwriting) and the hint to let only the home network in – direct access is only protected by the
   profile PINs.
+- **HTTPS set up by itself:** after saving an `https` App URL the dialog «🔧 Set up HTTPS» opens at once, with a
+  checklist (file in `/share`, NGINX app installed and running, «Custom configuration» on, domain, test). After a
+  confirmation Family Quest writes its block, switches on `customize` in the NGINX app (only `active`, and `default`
+  when it is empty – the full options otherwise unchanged), restarts the NGINX app and tests the App URL. A banner at
+  the top of «Link for tablets and phones» shows whether HTTPS works («⚠️ HTTPS not set up yet – the QR code does not
+  work yet» with a big button), «🔄 Update HTTPS» after a change of the App URL, and «↩ Undo». For this the app now
+  has the Supervisor role `manager` (used only for the NGINX app, only on request); the manual block stays as a
+  fallback.
 
 ## 1.2.1.1
 

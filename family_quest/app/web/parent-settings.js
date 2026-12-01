@@ -311,7 +311,7 @@ async function httpsSetupDialog({ onDone, openManual }) {
     const domainDetail = dom.ok === false
       ? I18N.tr(T("NGINX app: «{0}», App URL: «{1}» – Family Quest does not change the domain; set the same in both.")).replace("{0}", dom.value || "–").replace("{1}", dom.want || "–")
       : null;
-    const defDetail = (sp.default ? !sp.default.ok : st.default_matches === false)
+    const defDetail = (sp.default ? !sp.default.ok : st.default_matches === false && !st.default_missing)
       ? I18N.tr(T("customize › default is «{0}» and does not include our file – set it to nginx_proxy_default*.conf in the NGINX app.")).replace("{0}", sp.default ? sp.default.value : st.customize_default)
       : null;
     list.replaceChildren(
@@ -320,16 +320,19 @@ async function httpsSetupDialog({ onDone, openManual }) {
         st.installed === false ? installLink() : st.version ? h("span", { translate: "no" }, "v" + st.version) : "",
         !res && st.installed && !st.running ? [" – ", T("will be started")] : ""),
       row(defDetail ? "warn" : step("active", st.customize_active ? "ok" : "todo"), T("«Custom configuration» on"),
-        defDetail || (!res && !st.customize_active ? T("will be switched on (customize › active)") : "")),
+        defDetail || (!res && !st.customize_active ? T("will be switched on (customize › active)") : ""),
+        !defDetail && !res && st.default_missing ? h("div", I18N.tr(T("customize › default is empty – will be set to {0}")).replace("{0}", "nginx_proxy_default*.conf")) : ""),
       row(domainDetail ? "warn" : step("domain", st.domain_matches ? "ok" : "todo"), T("Domain matches"), domainDetail || (st.domain ? h("span", { translate: "no" }, st.domain) : "")),
       row(running ? "run" : test === "ok" || test === "active" ? "ok" : test === "unreachable" ? "warn" : res ? "bad" : "todo", T("Test"), testText(test)));
   };
   const what = () => {
     const items = [];
     if (!st.file_current) items.push(h("li", I18N.tr(T("Write the NGINX block to {0}")).replace("{0}", "/share/" + st.file)));
-    if (!st.customize_active) items.push(h("li", T("NGINX app: switch on «Custom configuration» (customize › active) – only this option. Domain, certificate, Cloudflare and HSTS stay as they are.")));
+    if (!st.customize_active) items.push(h("li", T("NGINX app: switch on «Custom configuration» (customize › active)")));
+    if (st.default_missing) items.push(h("li", I18N.tr(T("NGINX app: set customize › default to {0} (it is empty)")).replace("{0}", "nginx_proxy_default*.conf")));
     items.push(h("li", T("Restart the NGINX app (everything behind it is offline for a few seconds)")));
     changes.replaceChildren(h("p", h("strong", T("What Family Quest changes:"))), h("ul.small", ...items),
+      h("p.small", T("Nothing else in the NGINX app changes: domain, certificate, servers, Cloudflare and HSTS stay as they are.")),
       st.undo || !st.customize_active ? h("p.small.muted", T("«Undo» switches the custom configuration back off later.")) : "");
   };
   if (st.needs_update) { title.replaceChildren("🔄 ", T("Update HTTPS")); go.replaceChildren("✓ ", T("Update now")); }

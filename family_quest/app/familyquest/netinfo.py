@@ -223,9 +223,10 @@ NGINX_SLUG = "core_nginx_proxy"
 NGINX_LINK = f"/hassio/addon/{NGINX_SLUG}/info"          # the NGINX app in Home Assistant (install / configure)
 NGINX_HOST = "core-nginx-proxy"                          # its name in the Home Assistant network (slug, - for _)
 NGINX_MARK = "# Family Quest behind the NGINX app of Home Assistant"   # first line of our block: the file is ours
-UNDO_KEY = "nginx_undo"                                  # {"active": <customize.active before>} while «Undo» is possible
+UNDO_KEY = "nginx_undo"     # {"active": <before>, "default": {"absent", "value"}} – what the setup changed, for «Undo»
 _TRANSPORT = None                                        # tests: an httpx.MockTransport for Supervisor and probes
 _SLEEP = asyncio.sleep                                   # tests: no waiting
+STANDARD_DEFAULT = "nginx_proxy_default*.conf"           # the NGINX app's own customize.default
 WAIT_START = 30                                          # seconds the NGINX app may take to start after a restart
 
 
@@ -408,7 +409,7 @@ async def nginx_status(fq, with_probe: bool = True) -> dict:
            "file": fs["file"], "share": fs["share"], "file_exists": fs["file_exists"], "file_current": fs["file_current"],
            "file_ours": fs["file_ours"], "path": fs["snippet"]["path"], "addon_link": NGINX_LINK,
            "installed": None, "running": False, "state": None, "version": None, "domain": "", "domain_matches": None,
-           "customize_active": None, "customize_default": "", "default_matches": None,
+           "customize_active": None, "customize_default": "", "default_matches": None, "default_missing": None,
            "undo": fq.db.get_setting(UNDO_KEY) is not None, "error": None, "message": ""}
     try:
         async with _supervisor(s) as c:
@@ -423,7 +424,8 @@ async def nginx_status(fq, with_probe: bool = True) -> dict:
         out.update(installed=True, state=info.get("state"), running=info.get("state") == "started",
                    version=info.get("version"), domain=domain, domain_matches=bool(domain) and domain == host.rstrip("."),
                    customize_active=bool(cust.get("active")), customize_default=str(cust.get("default") or ""),
-                   default_matches=_default_matches(str(cust.get("default") or ""), fs["file"]))
+                   default_matches=_default_matches(str(cust.get("default") or ""), fs["file"]),
+                   default_missing=not str(cust.get("default") or "").strip())
     elif out["error"] is None:
         out["installed"] = False
     out["probe"] = await probe(fq) if with_probe and url else {"state": "none"}
@@ -464,9 +466,9 @@ async def _probe_after_start(fq) -> dict:
 
 async def nginx_setup(fq, overwrite: bool = False, who: str = "") -> dict:
     """HTTPS through the NGINX app in one go – only after the parents confirmed (the API checks confirm):
-    (a) our block into /share (a different file only with overwrite), (b) customize.active on – the full options, only
-    this one value changed, the value before kept for «Undo», (c) customize.default not touched (a warning when it
-    does not include our file), (d) restart the NGINX app (start when stopped) – whenever something changed, or the
+    (a) our block into /share (a different file only with overwrite), (b) customize.active on, and customize.default
+    = nginx_proxy_default*.conf when it is missing or empty – the full options, only these values changed, the values
+    before kept for «Undo», (c) another customize.default is not touched (a warning when it does not include our file), (d) restart the NGINX app (start when stopped) – whenever something changed, or the
     test does not find the block yet, (e) wait until it runs, then test the App URL.
     Raises SupervisorError / FileRefused; returns the steps with their result."""
     url = fq.db.get_setting("public_url") or ""
@@ -487,20 +489,29 @@ async def nginx_setup(fq, overwrite: bool = False, who: str = "") -> dict:
         opt = dict(info.get("options") or {})
         cust = dict(opt.get("customize") or {})
         changed = w["written"]
-        if not cust.get("active"):                                              # (b)
-            prev = cust.get("active", False)
-            new = {**opt, "customize": {"default": "nginx_proxy_default*.conf", "servers": "nginx_proxy/*.conf", **cust, "active": True}}
-            await _sup(c, "POST", f"/addons/{NGINX_SLUG}/options", {"options": new})
-            await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, {"active": bool(prev)})
-            log.info("HTTPS setup (%s): NGINX app customize.active %s → true", who or "parent", prev)
-            steps["active"] = {"ok": True, "changed": True}
-            cust["active"] = True
+        # (b) only customize.active – and customize.default when it is missing or empty (the NGINX app's standard
+        # value, the include inside the Home Assistant server block: our block is a location). servers stays.
+        new_cust, undo = dict(cust), {}
+        if not cust.get("active"):
+            new_cust["active"] = True
+            undo["active"] = bool(cust.get("active", False))
+        default_missing = not str(cust.get("default") or "").strip()
+        if default_missing:
+            new_cust["default"] = STANDARD_DEFAULT
+            undo["default"] = {"absent": "default" not in cust, "value": cust.get("default")}
+        if new_cust != cust:
+            await _sup(c, "POST", f"/addons/{NGINX_SLUG}/options", {"options": {**opt, "customize": new_cust}})
+            prev = fq.db.get_setting(UNDO_KEY)
+            # a second setup keeps the first «before» (the state before Family Quest touched anything)
+            await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, {**undo, **(prev if isinstance(prev, dict) else {})})
+            log.info("HTTPS setup (%s): NGINX app customize %s → %s", who or "parent",
+                     {k: cust.get(k) for k in undo}, {k: new_cust[k] for k in undo})
             changed = True
-        else:
-            steps["active"] = {"ok": True, "changed": False}
-        default = str(cust.get("default") or "nginx_proxy_default*.conf")      # (c) never changed
-        steps["default"] = {"ok": _default_matches(default, out["file"]), "value": default,
-                            "want": "nginx_proxy_default*.conf"}
+        steps["active"] = {"ok": True, "changed": "active" in undo}
+        cust = new_cust
+        default = str(cust.get("default") or "")                                  # (c) another pattern: never changed
+        steps["default"] = {"ok": _default_matches(default, out["file"]), "value": default, "want": STANDARD_DEFAULT,
+                            "changed": default_missing}
         domain = str(opt.get("domain") or "").strip().lower().rstrip(".")
         host = (urlsplit(url).hostname or "").lower().rstrip(".")
         steps["domain"] = {"ok": bool(domain) and domain == host, "value": domain, "want": host}
@@ -520,8 +531,8 @@ async def nginx_setup(fq, overwrite: bool = False, who: str = "") -> dict:
 
 
 async def nginx_undo(fq, who: str = "") -> dict:
-    """«Undo»: customize.active of the NGINX app back to what it was before the setup (full options, only this value),
-    restart the NGINX app. Our file in /share stays (without customize it is not read)."""
+    """«Undo»: customize.active of the NGINX app back to what it was before the setup – and customize.default, when the
+    setup filled it in (full options, only these values), then restart the NGINX app. Our file in /share stays (without customize it is not read)."""
     prev = fq.db.get_setting(UNDO_KEY)
     if not isinstance(prev, dict):
         raise FileRefused(400, _t("Nothing to undo"))
@@ -532,10 +543,18 @@ async def nginx_undo(fq, who: str = "") -> dict:
             return {"ok": True, "result": "not_installed", "addon_link": NGINX_LINK}
         opt = dict(info.get("options") or {})
         cust = dict(opt.get("customize") or {})
-        if bool(cust.get("active")) != bool(prev.get("active")):
-            await _sup(c, "POST", f"/addons/{NGINX_SLUG}/options",
-                       {"options": {**opt, "customize": {**cust, "active": bool(prev.get("active"))}}})
-            log.info("HTTPS undo (%s): NGINX app customize.active → %s", who or "parent", bool(prev.get("active")))
+        new_cust = dict(cust)
+        if "active" in prev:
+            new_cust["active"] = bool(prev["active"])
+        d = prev.get("default")
+        if isinstance(d, dict) and cust.get("default") == STANDARD_DEFAULT:      # only what we set ourselves
+            if d.get("absent"):
+                new_cust.pop("default", None)
+            else:
+                new_cust["default"] = d.get("value")
+        if new_cust != cust:
+            await _sup(c, "POST", f"/addons/{NGINX_SLUG}/options", {"options": {**opt, "customize": new_cust}})
+            log.info("HTTPS undo (%s): NGINX app customize %s → %s", who or "parent", cust, new_cust)
         state = await _restart(c, info.get("state"))
         log.info("HTTPS undo (%s): NGINX app restarted (%s)", who or "parent", state)
     await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, None)

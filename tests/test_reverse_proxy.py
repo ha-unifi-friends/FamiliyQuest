@@ -393,7 +393,7 @@ class FakeSupervisor:
                 raise httpx.ConnectError("no route")
             st, ct, txt = self.internal
             return httpx.Response(st, headers={"content-type": ct}, text=txt)
-        if req.url.host == "ha.example.org":
+        if req.url.host in ("ha.example.org", "ha.yota.ch"):
             st, ct, txt = self.site()
             if st is None:
                 raise httpx.ConnectError("unreachable")
@@ -537,7 +537,8 @@ def test_nginx_setup_default_mismatch_is_a_warning(client, sup):
     sup.options["customize"]["default"] = "mine.conf"
     sup.site_after = sup.site_before                                     # our file is not included
     d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
-    assert not d["ok"] and d["steps"]["default"] == {"ok": False, "value": "mine.conf", "want": "nginx_proxy_default*.conf"}
+    assert not d["ok"] and d["steps"]["default"] == {"ok": False, "value": "mine.conf", "want": "nginx_proxy_default*.conf",
+                                                    "changed": False}
     assert sup.options["customize"]["default"] == "mine.conf"           # never changed
 
 
@@ -599,3 +600,47 @@ def test_probe_unreachable_and_internal_route(client, sup):
     inner = [c for c in sup.calls if c[1].startswith("core-nginx-proxy")][-1]
     assert inner[1] == "core-nginx-proxy/familyquest/api/info"
     assert sup.last_internal.headers["host"] == "ha.example.org" and sup.last_internal.extensions["sni_hostname"] == "ha.example.org"
+
+
+REAL_OPTIONS = {"domain": "ha.yota.ch", "certfile": "fullchain.pem", "keyfile": "privkey.pem", "use_ssl_backend": False,
+                "hsts": "max-age=31536000; includeSubDomains", "cloudflare": False,
+                "customize": {"active": False, "servers": "nginx_proxy/*.conf"}}
+
+
+def test_nginx_setup_real_options_default_absent(client, sup):
+    """The options of a real NGINX app 4.5.3: customize.default absent, servers set, active false. Setup sets active and
+    the standard default (our block is a location: the default include inside the HA server block), never servers;
+    undo removes default again and switches active back off – both restart."""
+    ph, _, _ = setup_family(client)
+    sup.options = copy.deepcopy(REAL_OPTIONS)
+    sup.calls.clear()
+    _https(client, ph, "https://ha.yota.ch/familyquest-beta/")
+    st = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert st["default_missing"] is True and st["customize_active"] is False and st["domain_matches"] is True
+    sup.site_after = (403, "text/html", "forbidden")
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["ok"], d
+    assert d["steps"]["default"] == {"ok": True, "value": "nginx_proxy_default*.conf", "want": "nginx_proxy_default*.conf", "changed": True}
+    posts = [c for c in sup.calls if c[0] == "POST"]
+    want = copy.deepcopy(REAL_OPTIONS)
+    want["customize"] = {"active": True, "servers": "nginx_proxy/*.conf", "default": "nginx_proxy_default*.conf"}
+    assert posts[0][2] == {"options": want} and posts[1][1].endswith("/restart")
+    assert (client.app.state.fq.settings.share_dir / "nginx_proxy_default_familyquest.conf").is_file()
+    sup.calls.clear()
+    assert client.post("/api/parent/nginx-undo", headers=ph).json()["result"] == "undone"
+    posts = [c for c in sup.calls if c[0] == "POST"]
+    assert posts[0][2] == {"options": REAL_OPTIONS} and posts[1][1].endswith("/restart")
+    assert sup.options == REAL_OPTIONS
+
+
+def test_nginx_setup_other_default_is_kept(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    sup.options["customize"]["default"] = "nginx_proxy_default_x.conf other*.conf"
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["steps"]["default"]["ok"] is False and d["steps"]["default"]["changed"] is False
+    assert sup.options["customize"]["default"] == "nginx_proxy_default_x.conf other*.conf"
+    # a matching pattern of its own is fine
+    assert netinfo._default_matches("nginx_proxy_default*.conf", "nginx_proxy_default_familyquest_beta.conf")
+    assert netinfo._default_matches("a.conf /share/nginx_proxy_default_fam*.conf", "nginx_proxy_default_familyquest.conf")
+    assert not netinfo._default_matches("", "nginx_proxy_default_familyquest.conf")

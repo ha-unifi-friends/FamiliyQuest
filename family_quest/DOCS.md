@@ -523,7 +523,41 @@ Parent area › Settings › **📱 Link for tablets and phones**:
   ignored, so nobody can pretend to be in the home network. Home Assistant ingress stays as it was, and the Home
   Assistant user headers are only ever trusted through ingress – never from a proxy. Saving proxies that would make
   your own device an address outside the parent networks is refused.
-- **🔒 Over HTTPS (NGINX app)** – the NGINX block, filled in with the path of the app URL and the app's host
+- **🔧 Set up HTTPS (automatic)** – as soon as an `https` App URL is saved (not Nabu Casa), the dialog
+  **Set up HTTPS** opens by itself, and a banner at the top of the section shows the state: «✅ HTTPS active», «🔒 HTTPS
+  works only in the home network ✓» (NGINX answers and refuses Home Assistant itself – its `allow`/`deny`), or
+  «⚠️ HTTPS not set up yet – the QR code does not work yet» with the button **🔧 Set up HTTPS**. The dialog shows a
+  checklist with the live state – *File in /share*, *NGINX app installed and running*, *«Custom configuration» on*,
+  *Domain matches*, *Test* – and says exactly what will change. Only after **Set up now** Family Quest:
+  1. writes its block to `/share/nginx_proxy_default_familyquest.conf` (an existing file with other content only after
+     a second question);
+  2. switches on `customize` › `active` in the NGINX app – and sets `customize` › `default` to
+     `nginx_proxy_default*.conf` when it is empty or missing (the add-on's standard value: our block is a `location`,
+     the `default` include sits inside the Home Assistant server block; `servers` is for whole server blocks and is
+     not used). It sends the NGINX app's full options back with only these values changed. If `default` holds
+     another pattern that does not include our file, it is **not** changed – the dialog says what to set;
+  3. restarts the NGINX app (starts it when it is stopped) – whenever something changed, or when the test does not
+     find the block yet – waits until it runs (up to about 30 seconds) and
+  4. tests `<App URL>api/info`: Family Quest answers (✓), NGINX answers with 403 (✓ – the block is in use and only
+     lets the home network in; Family Quest itself runs inside Home Assistant), Home Assistant / 404 (✗ not in use),
+     no answer (the own domain is often not reachable from inside – then Family Quest asks the NGINX app directly in
+     the Home Assistant network, `core-nginx-proxy:443` with your domain as name; otherwise open the link on a device
+     at home).
+
+  When the App URL changes later, the banner offers **🔄 Update HTTPS**: it rewrites the block and restarts the NGINX
+  app. **↩ Undo** (in the banner) sets `customize` › `active` – and `default`, when Family Quest filled it in – back
+  to what they were before and restarts the NGINX app; the file in `/share` stays (without `customize` it is not
+  read). Every change is written to the app's log.
+
+  **Why the manager role:** reading the NGINX app's state works with the normal rights of an app; changing another
+  app's options and restarting it needs the Supervisor role `manager` (`hassio_role: manager` in the app's
+  configuration – Home Assistant shows it on the app page). Family Quest uses it only for the NGINX app
+  (`core_nginx_proxy`) and only on your request: it never changes the domain, certificate, key, `servers`,
+  `use_ssl_backend`, Cloudflare or HSTS, and never touches any other app. The role would technically allow more
+  (managing apps, backups and Home Assistant itself through the Supervisor API) – Family Quest has no code that does.
+  An older app version without the role gets «The app needs the manager role – update the app»; the manual way
+  below still works.
+- **🔒 Over HTTPS (NGINX app)** – the manual way (fallback, e.g. without the manager role): the NGINX block, filled in with the path of the app URL and the app's host
   name in the Home Assistant network (internal port 8099), with `allow` for your home network (the *allowed networks*
   of the app, else the network of Home Assistant) and `deny all`:
   1. Save the app URL and add `172.30.32.0/23` to the trusted proxies.
@@ -532,7 +566,7 @@ Parent area › Settings › **📱 Link for tablets and phones**:
      second confirmation asks before it is overwritten – Family Quest never overwrites it silently and only ever
      writes this one file).
   3. NGINX app › Configuration: `customize` › `active: true` (`default: nginx_proxy_default*.conf`), then restart the
-     NGINX app.
+     NGINX app. (**🔧 Set up HTTPS** does steps 2 and 3 by itself.)
 
 **Important:** whoever reaches Family Quest directly is only stopped by the **PIN of the profiles**. Keep the
 `allow`/`deny` lines for your home network and never open the address to the internet without them. The option
@@ -551,7 +585,8 @@ the same NGINX app. Each writes its own file with its own default path, so the b
 | Family Quest Dev | `nginx_proxy_default_familyquest_dev.conf` | `/familyquest-dev/` |
 
 For example `https://ha.example.org/familyquest-beta/` for the beta and `https://ha.example.org/familyquest-dev/` for
-the dev app: set the app URL in each app, write each block, restart the NGINX app once. The NGINX app picks up
+the dev app: set the app URL in each app and run **🔧 Set up HTTPS** in each (or write each block by hand and restart
+the NGINX app once). The NGINX app picks up
 all three files (`nginx_proxy_default*.conf`); `location /familyquest/` does not match `/familyquest-beta/` (the path
 ends with `/`). Use different paths when you set your own – two apps on the same path cannot work.
 
