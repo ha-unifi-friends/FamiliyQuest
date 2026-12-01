@@ -94,8 +94,13 @@ async def app_link(request: Request) -> dict:
     from the parent area in Home Assistant open the app there – an ingress address opened outside of Home Assistant
     (e.g. Safari from the companion app) only answers «401: Unauthorized»."""
     from ..netinfo import home_access
-    acc = await home_access(app_of(request).settings)
-    return {"port": acc.get("port") if acc.get("enabled") else None, "ips": acc.get("ips") or []}
+    from .auth import via_ingress
+    fq = app_of(request)
+    acc = await home_access(fq.settings)
+    # the public address the parents set (e.g. https://…/familyquest/ behind NGINX) – only for the parent area in Home
+    # Assistant, which builds its «Family Quest App» link from it
+    pub = (fq.db.get_setting("public_url") or None) if via_ingress(request) else None
+    return {"port": acc.get("port") if acc.get("enabled") else None, "ips": acc.get("ips") or [], "public_url": pub}
 
 
 @router.get("/ha-panel")

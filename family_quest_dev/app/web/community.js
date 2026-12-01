@@ -218,11 +218,13 @@ async function guestInvite(game, gid) {
   try { r = await api("community/guests", { method: "POST", body: { game, on: true, gid } }); } catch (e) { return toast(e.message, "bad"); }
   const a = r.access || {};
   const host = (a.ips && a.ips[0]) || location.hostname;
-  const url = `http://${host}:${a.port || a.default_port || 8099}/guest?c=${encodeURIComponent(r.invite.code)}`;
+  // the public address the parents set (e.g. https://…/familyquest/ behind NGINX), else the direct access at home
+  const base = a.base || `http://${host.includes(":") ? `[${host}]` : host}:${a.port || a.default_port || 8099}/`;
+  const url = `${base}guest?c=${encodeURIComponent(r.invite.code)}`;
   const field = h("input", { type: "url", readonly: true, value: url, onfocus: e => e.target.select() });
   const gamePane = h("div.gi-pane",
     h("p", T("Guests scan the code with their phone in our home network, type their name and play along.")),
-    !a.enabled && a.port == null ? h("p.warn-text", T("Direct access is still off: in Home Assistant open the app → Configuration, switch on direct_access and restart the app.")) : null,
+    !a.enabled && a.port == null && !a.base ? h("p.warn-text", T("Direct access is still off: in Home Assistant open the app → Configuration, switch on direct_access and restart the app.")) : null,
     h("div.qr-box.guest-qr", qrSvg(url)), field);
   // with a guest Wi-Fi QR code (parent area › Settings › Home Assistant): a switch «Game | Guest WiFi» – guests join the
   // Wi-Fi first, then scan the game. The picture comes through the app with the login of this device (api/guest-wifi-qr).
