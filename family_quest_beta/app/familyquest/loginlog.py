@@ -1,30 +1,86 @@
 """Log of logins: failed ones are shown in the parent area with IP, MAC and device name.
 
-IP: through Home Assistant ingress every request comes from the Supervisor proxy (172.30.32.2); Home Assistant
-passes the real address in X-Forwarded-For. With direct access the connection's address is used.
+IP (client_ip – the one place that tells who the client is, also for the network filter and the guest networks):
+through Home Assistant ingress every request comes from the Supervisor proxy (172.30.32.2); Home Assistant passes the
+real address in X-Forwarded-For. Behind a reverse proxy the parents entered as trusted (Settings › Link for tablets,
+e.g. the NGINX app of Home Assistant) the same. From every other client these headers are ignored – anybody could
+send them – and the connection's address is used.
 Device: the UniFi integration has a device_tracker per client with the attributes ip, mac, host_name – the
 app mirrors the Home Assistant states (planer host), so the device is looked up there.
 Successful logins are logged too: they tell who normally logs in from an address.
 """
 from __future__ import annotations
 
+import ipaddress
+
 from .api.auth import INGRESS_IP
+from . import netfilter
 
 KEEP_DAYS = 180
+SUPERVISOR_INTERNAL = ("172.30.32.", "172.30.33.")     # the proxies of Home Assistant itself (hassio network)
+_SCOPE_KEY = "fq.client_ip"
+
+
+def trusted_proxies(request) -> list[str]:
+    """The reverse proxies the parents trust (setting trusted_proxies) – [] without an app (tests with a fake request)."""
+    fq = getattr(getattr(getattr(request, "app", None), "state", None), "fq", None)
+    if fq is None:
+        return []
+    try:
+        return list(fq.db.get_setting("trusted_proxies") or [])
+    except Exception:  # noqa: BLE001 – never fail a request because of the setting
+        return []
+
+
+def from_trusted_proxy(request, proxies: list[str] | None = None) -> bool:
+    """The connection comes from Home Assistant ingress or from a reverse proxy the parents trust."""
+    host = request.client.host if getattr(request, "client", None) else ""
+    if host == INGRESS_IP:
+        return True
+    proxies = trusted_proxies(request) if proxies is None else proxies
+    return bool(proxies) and netfilter.allowed(host, proxies)
+
+
+def _ip(v: str) -> str | None:
+    v = v.strip().strip('"')
+    if v.startswith("[") and "]" in v:                      # [2001:db8::1]:1234
+        v = v[1:v.index("]")]
+    try:
+        return str(ipaddress.ip_address(v))
+    except ValueError:
+        return None
+
+
+def forwarded_ip(host: str, headers, proxies: list[str]) -> str:
+    """The client behind trusted proxies: X-Forwarded-For (else X-Real-IP), read from the right – every proxy appends
+    the address it saw, so the right-most address that is not one of the trusted proxies (nor a proxy of Home Assistant
+    itself) is the client; what stands further left could have been sent by the client itself."""
+    parts = [x.strip() for x in (headers.get("x-forwarded-for") or "").split(",") if x.strip()]
+    if not parts and (real := (headers.get("x-real-ip") or "").strip()):
+        parts = [real]
+    for raw in reversed(parts):
+        ip = _ip(raw)
+        if ip is None:                                      # not an address: a proxy never writes that – stop here
+            return host
+        if ip.startswith(SUPERVISOR_INTERNAL) or (proxies and netfilter.allowed(ip, proxies)):
+            continue
+        return ip
+    if parts:                                               # only proxies: the left-most is the first one
+        return _ip(parts[0]) or host
+    return host
 
 
 def client_ip(request) -> str:
-    host = request.client.host if request.client else ""
-    if host == INGRESS_IP:
-        # the proxies of Home Assistant append the address they saw – the right-most outside address is the real
-        # client; the left-most could have been sent by the client itself
-        parts = [x.strip() for x in request.headers.get("x-forwarded-for", "").split(",") if x.strip()]
-        for ip in reversed(parts):
-            if not ip.startswith(("172.30.32.", "172.30.33.")):
-                return ip
-        if parts:
-            return parts[0]
-    return host
+    """The address of the client (see the top of this file) – worked out once per request."""
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and _SCOPE_KEY in scope:
+        return scope[_SCOPE_KEY]
+    host = request.client.host if getattr(request, "client", None) else ""
+    proxies = trusted_proxies(request)
+    ip = forwarded_ip(host, request.headers, proxies) if from_trusted_proxy(request, proxies) else host
+    if isinstance(scope, dict):
+        scope[_SCOPE_KEY] = ip
+    return ip
 
 
 def device(fq, ip: str) -> tuple[str | None, str | None]:

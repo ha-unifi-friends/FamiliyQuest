@@ -210,7 +210,7 @@ async function releaseNotes() {
 // «⭐ Family Quest App»: a dialog with the QR code of the kids' app, print and open in a new tab – so it is clear where
 // the app is and how the children sign in
 function appLinkDialog(href) {
-  const link = new URL(href, location.href).href, direct = !!(P.appLink && P.appLink.port) || !(P.info && P.info.via_ha);
+  const link = new URL(href, location.href).href, direct = !!(P.appLink && (P.appLink.port || P.appLink.public_url)) || !(P.info && P.info.via_ha);
   const close = () => m.close();
   // without direct access the address is the Home Assistant ingress one – no use for the children's devices
   // (long QR code, 401 without a Home Assistant login): only the hint how to switch it on
@@ -236,6 +236,7 @@ function appLinkAttrs({ dialog = false } = {}) {
   const base = { rel: "noopener", translate: "no" };
   if (!P.info || !P.info.via_ha) return { ...base, href: "app", target: "_blank" };
   const l = P.appLink;
+  if (l && l.public_url) return { ...base, href: l.public_url + "app", target: "_blank" };   // the public address (e.g. NGINX)
   if (!l || !l.port) return { ...base, href: "app" };            // no direct access: open it right here inside Home Assistant
   const host = location.hostname, local = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.)|\.local$|^[^.]+$/.test(host);
   const ip = (local ? host : (l.ips || [])[0] || host).replace(/^\[|\]$/g, "");

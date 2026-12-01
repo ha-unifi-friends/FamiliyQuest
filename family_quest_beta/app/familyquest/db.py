@@ -913,6 +913,8 @@ DEFAULT_SETTINGS = {
     "guest_networks": [],                # guest Wi-Fi: only games with a QR code invitation (no family login)
     "guest_wifi_qr": None,               # image.* / camera.* entity with the guest Wi-Fi QR code (e.g. UniFi) – shown in «Invite guests»
     "parent_networks": [],               # … that may open the parent area – empty = all
+    "public_url": "",                    # the address of the app for links, QR codes and posters (e.g. behind NGINX) – "" = automatic
+    "trusted_proxies": [],               # reverse proxies (CIDR) whose X-Forwarded-For / X-Real-IP is read (loginlog.client_ip)
     "calendar": None,                    # family calendar (calendar.py): Home Assistant calendars shown read-only
     "dashboard": None,                   # kiosk dashboard (dashboard.py)
     "translations": None,                # own texts and languages (translations.py)

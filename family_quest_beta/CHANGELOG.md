@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.2-beta.12
+
+- HTTPS / reverse proxy: set a public address (e.g. https://ha.example.org/familyquest/) in Settings > Link for tablets - QR code, poster, kiosk link, guest invitations and the app link use it
+- Trusted proxies: behind NGINX the real client address is taken from X-Forwarded-For (only from the listed proxies) - network filter, guest network, login log and device lookup stay right
+- Family Quest works under a sub-path; a ready NGINX block (copy or write to /share after confirmation) with the steps for the NGINX app
+
 ## 1.2.2-beta.11
 
 - Fix: a family quiz with only one language (most quizzes, also imported ones) showed an empty page after Start

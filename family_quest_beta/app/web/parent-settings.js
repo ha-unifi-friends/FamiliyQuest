@@ -96,22 +96,127 @@ function weatherBox(part) {
 }
 
 // ---------------------------------------------------------------- link + QR code for tablets and phones
+/** Where links, QR codes and posters point to (direct-access answer): the public address the parents set (e.g. behind
+ *  the NGINX app), else the direct access in the home network. */
+function appBase(d) {
+  if (d && d.base) return d.base;
+  const host = (d && d.ips && d.ips[0]) || location.hostname;
+  return `http://${host.includes(":") ? `[${host}]` : host}:${(d && (d.port || d.default_port)) || 8099}/`;
+}
+
+/** The same rules as the server (netinfo.clean_public_url): http(s), no user, no query or fragment, plain path parts;
+ *  "" = automatic. Returns the normalised address or null. */
+function cleanPublicUrl(v) {
+  v = String(v || "").trim();
+  if (!v) return "";
+  let u;
+  try { u = new URL(v); } catch { return null; }
+  if (!/^https?:$/.test(u.protocol) || !u.hostname || u.username || u.password || u.search || u.hash || /[?#@\s]/.test(v)) return null;
+  let path = u.pathname || "/";
+  if (!path.endsWith("/")) path += "/";
+  if (!/^\/(?:[A-Za-z0-9._~-]+\/)*$/.test(path) || path.split("/").some(x => x === "." || x === "..")) return null;
+  return `${u.protocol}//${u.host}${path}`;
+}
+
 function linkSection() {
-  const url = h("input", { type: "url", spellcheck: false, onfocus: e => e.target.select() });
-  const qr = h("div.qr-box"), warn = h("div");
-  const draw = () => qr.replaceChildren(url.value ? qrSvg(url.value.trim()) : "");
-  url.addEventListener("input", draw);
-  call("parent/direct-access").then(d => {
-    const host = (d.ips && d.ips[0]) || location.hostname;
-    url.value = `http://${host}:${d.port || d.default_port || 8099}/`; draw();
-    if (!d.enabled) warn.replaceChildren(h("p.warn-text",
-      T("Direct access is still off: in Home Assistant open the app → Configuration, switch on direct_access and restart the app.")));
-  }).catch(() => { url.value = `http://${location.hostname}:8099/`; draw(); });
+  const pub = h("input", { type: "url", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("Public address") });
+  const proxies = h("input", { type: "text", spellcheck: false, autocomplete: "off", translate: "no", placeholder: "172.30.32.0/23", "aria-label": T("Trusted proxies") });
+  const qr = h("div.qr-box"), warn = h("div"), shown = h("p.small.link-now", { translate: "no" }), msg = h("p.small.bad", { role: "alert", hidden: true });
+  const autoHint = h("span.hint"), detected = h("div.row.wrap.small", { hidden: true }), proxyTip = h("div.row.wrap.small");
+  const back = h("button.btn.small.ghost", { type: "button", hidden: true }, "↺ ", T("Back to automatic"));
+  let d = {}, link = "";
+  const draw = () => {
+    const v = cleanPublicUrl(pub.value);
+    msg.hidden = v !== null;
+    if (v === null) msg.textContent = I18N.tr(T("Not a valid address: http:// or https://, without user, ? or #, e.g. https://ha.example.org/familyquest/"));
+    link = v || (d.public_url && v === null ? d.public_url : appBase({ ...d, base: null }));
+    qr.replaceChildren(link ? qrSvg(link) : "");
+    shown.replaceChildren(h("a", { href: link, target: "_blank", rel: "noopener" }, link));
+  };
+  const show = r => {
+    d = r || {};
+    pub.value = d.public_url || "";
+    pub.placeholder = appBase({ ...d, base: null });
+    autoHint.textContent = I18N.tr(T("Empty = automatic: {0}")).replace("{0}", appBase({ ...d, base: null }));
+    proxies.value = (d.trusted_proxies || []).join(", ");
+    back.hidden = !d.public_url;
+    warn.replaceChildren(d.enabled === false ? h("p.warn-text",
+      T("Direct access is still off: in Home Assistant open the app → Configuration, switch on direct_access and restart the app.")) : "");
+    detected.hidden = !(d.detected && d.detected !== d.public_url);
+    if (!detected.hidden) detected.replaceChildren(h("span.muted", I18N.tr(T("Detected: {0}")).replace("{0}", d.detected)),
+      h("button.btn.small.ghost", { type: "button", onclick: () => { pub.value = d.detected; draw(); } }, T("Use it")));
+    tip();
+    draw();
+  };
+  const tip = () => {
+    const has = proxies.value.split(/[\s,;]+/).includes("172.30.32.0/23");
+    proxyTip.replaceChildren(...(has ? [] : [h("button.btn.small.ghost", { type: "button", translate: "no", onclick: () => {
+      proxies.value = [proxies.value.trim(), "172.30.32.0/23"].filter(Boolean).join(", "); tip();
+    } }, "+ 172.30.32.0/23"), h("span.muted", T("(Home Assistant network, NGINX app)"))]));
+  };
+  const save = async body => {
+    try { show(await call("parent/public-access", { method: "PUT", body })); toast(T("Saved"), "good"); if (help.open) loadHelp(); }
+    catch (e) { msg.hidden = false; msg.textContent = e.message; }
+  };
+  pub.addEventListener("input", draw);
+  proxies.addEventListener("input", tip);
+  back.onclick = () => save({ public_url: "" });
+  const saveBtn = h("button.btn.small", { type: "button", onclick: () => {
+    const v = cleanPublicUrl(pub.value);
+    if (v === null) { draw(); pub.focus(); return; }
+    save({ public_url: v, trusted_proxies: proxies.value });
+  } }, "✓ ", T("Save"));
+  // 🔒 Over HTTPS: the block for the NGINX app of Home Assistant (copy, or write it to /share after a confirmation)
+  const helpBody = h("div.nginx-body");
+  const help = h("details.nginx-help", h("summary", "🔒 ", T("Over HTTPS (NGINX app)")), helpBody);
+  const loadHelp = async () => {
+    let sn;
+    try { sn = await call("parent/nginx-snippet"); } catch { return; }
+    const state = h("p.small", sn.same ? ["✓ ", I18N.tr(T("Already in {0}")).replace("{0}", sn.share + "/" + sn.file)]
+      : sn.exists ? h("span.warn-text", I18N.tr(T("{0} exists already with other content.")).replace("{0}", sn.share + "/" + sn.file)) : "");
+    const write = async () => {
+      if (!(await confirmDialog(I18N.tr(T("Write the NGINX block to {0}?")).replace("{0}", sn.share + "/" + sn.file), { ok: T("Write file"), danger: false }))) return;
+      let r;
+      try { r = await api("parent/nginx-snippet", { method: "POST", body: { overwrite: false } }); }
+      catch (e) {
+        if (e.status !== 409) return toast(e.message, "bad");
+        if (!(await confirmDialog(I18N.tr(T("{0} exists already with other content. Replace it? Your own changes in it are lost.")).replace("{0}", sn.share + "/" + sn.file),
+          { ok: T("Overwrite"), danger: true }))) return;
+        try { r = await api("parent/nginx-snippet", { method: "POST", body: { overwrite: true } }); } catch (e2) { return toast(e2.message, "bad"); }
+      }
+      toast(r.written ? T("Written – restart the NGINX app") : T("The file is already up to date"), "good");
+      loadHelp();
+    };
+    helpBody.replaceChildren(
+      h("p.warn-text", "⚠️ ", T("Whoever reaches Family Quest directly is only stopped by the PIN of the profiles. Only let your home network in (allow / deny in the block) and never open it to the internet without that.")),
+      h("ol.small.nginx-steps",
+        h("li", T("Save the public address above (e.g. https://ha.example.org/familyquest/) and add 172.30.32.0/23 to the trusted proxies.")),
+        h("li", I18N.tr(T("Put this block into the file {0} – copy it, or let Family Quest write it.")).replace("{0}", "/share/" + sn.file)),
+        h("li", T("In Home Assistant open the NGINX app › Configuration and set customize › active to true (default: nginx_proxy_default*.conf).")),
+        h("li", T("Restart the NGINX app – then open the public address."))),
+      h("pre.example.nginx-conf", { translate: "no", tabindex: 0 }, sn.text),
+      h("div.row.wrap",
+        h("button.btn.small", { type: "button", onclick: async () => {
+          try { await navigator.clipboard.writeText(sn.text); toast(T("Copied"), "good"); }
+          catch { const sel = getSelection(), rg = document.createRange(); rg.selectNodeContents(helpBody.querySelector("pre")); sel.removeAllRanges(); sel.addRange(rg); }
+        } }, "📋 ", T("Copy")),
+        h("button.btn.small.ghost", { type: "button", onclick: write }, "💾 ", T("Write file to /share"))),
+      state,
+      h("p.small.muted", T("Direct access (direct_access) must stay on – the NGINX app reaches Family Quest inside Home Assistant. To use only HTTPS, empty the port 8099 in the app's Network settings.")));
+  };
+  help.addEventListener("toggle", () => { if (help.open) loadHelp(); });
+  call("parent/direct-access").then(show).catch(() => show({}));
   return section("📱 " + I18N.tr(T("Link for tablets and phones")),
     warn,
-    h("div.qr-row", qr, h("div.grow",
-      h("label.field", h("span", T("Address in the home network"), fieldInfo(T("Only reachable at home (Wi-Fi). Change it if the address is not right."))), url),
-      h("div.row", h("button.btn", { onclick: () => printPoster(url.value.trim()) }, "🖨️ ", T("Print poster"))))));
+    h("div.qr-row", qr, h("div.grow.link-form",
+      shown,
+      h("label.field", h("span", T("Public address"), fieldInfo(T("Optional, e.g. https://ha.example.org/familyquest/ behind the NGINX app of Home Assistant. The QR code, the poster, guest invitations and the kiosk link then use it."))), pub, autoHint),
+      detected, msg,
+      h("label.field", h("span", T("Trusted proxies"), fieldInfo(T("Needed behind NGINX for the right addresses of the devices (network filter, login log): Family Quest reads X-Forwarded-For only from these addresses – from nobody else. For the NGINX app of Home Assistant: 172.30.32.0/23."))), proxies),
+      proxyTip,
+      h("div.row.wrap", saveBtn, back,
+        h("button.btn.small.ghost", { type: "button", onclick: () => printPoster(link) }, "🖨️ ", T("Print poster"))))),
+    help);
 }
 
 async function printPoster(link) {
@@ -673,9 +778,9 @@ async function dashboardSections() {
   // link for the kiosk browser: the home network address (like the tablet link), plus the key
   const url = h("input", { type: "url", spellcheck: false, readonly: true, onfocus: e => e.target.select() });
   const qr = h("div.qr-box");
-  let base = `http://${location.hostname}:8099/`;
+  let base = appBase(null);
   const drawLink = key => { url.value = key ? base + "dashboard?key=" + key : ""; qr.replaceChildren(url.value ? qrSvg(url.value) : ""); };
-  call("parent/direct-access").then(d => { base = `http://${(d.ips && d.ips[0]) || location.hostname}:${d.port || d.default_port || 8099}/`; drawLink(c.key); }).catch(() => drawLink(c.key));
+  call("parent/direct-access").then(d => { base = appBase(d); drawLink(c.key); }).catch(() => drawLink(c.key));   // the public address too
   drawLink(c.key);
   const linkSec = section("🔗 " + I18N.tr(T("Link for the kiosk browser")),
     h("p.small.muted", T("Open this link in any browser on a wall tablet, TV or old phone – no login needed. Whoever has the link sees the dashboard, so only use it at home. Add &lang=fr-FR for a fixed language.")),
@@ -743,7 +848,7 @@ async function settingsStatus(main) {
     st.dashboard = !dash.enabled ? t(T("Off")) : [t(T("On")), dash.title || null, n(T("1 tile"), T("{0} tiles"), (dash.widgets || []).length)].filter(Boolean).join(" · ");
     st.kiosk = dash.key ? t(T("Link made")) : t(T("No link yet"));
   }
-  if (link) st.link = link.enabled ? `${(link.ips && link.ips[0]) || location.hostname}:${link.port || link.default_port || 8099}` : t(T("Direct access is off"));
+  if (link) st.link = link.public_url ? link.public_url : link.enabled ? `${(link.ips && link.ips[0]) || location.hostname}:${link.port || link.default_port || 8099}` : t(T("Direct access is off"));
   if (themes) {
     const on = themes.designs.filter(x => x.on).length, a = themes.active;
     st.themes = f(T("{0} of {1} designs on"), on, themes.designs.length) + (a ? " · " + (a.icon || "") + " " + (a.builtin ? t(a.name) : a.name) : "");
