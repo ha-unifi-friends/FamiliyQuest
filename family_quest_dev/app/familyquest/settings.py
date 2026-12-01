@@ -6,6 +6,7 @@ Environment variables (handy for local development and tests):
   FQ_HA_DISABLED   "1" = do not talk to Home Assistant
   FQ_HA_URL        Home Assistant base URL (default http://supervisor/core)
   FQ_HA_MEDIA_DIR  Home Assistant's media folder («My media», mapped read-only; default /media)
+  FQ_SHARE_DIR     Home Assistant's /share folder (NGINX help; default /share, in development <data>/../share)
   SUPERVISOR_TOKEN set by the Supervisor inside the add-on
 """
 from __future__ import annotations
@@ -59,6 +60,8 @@ class Settings:
     entity_prefix: str = "family_quest"
     # Home Assistant's media folder (Media → My media), mapped read-only: pictures for the pairs game and the crest
     ha_media_dir: Path = field(default_factory=lambda: Path(os.environ.get("FQ_HA_MEDIA_DIR", "/media")))
+    # Home Assistant's /share folder (the NGINX help writes its file there) – None: netinfo.share_dir decides
+    share_dir: Path | None = None
 
     @property
     def db_path(self) -> Path:

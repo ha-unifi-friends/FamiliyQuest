@@ -220,7 +220,8 @@ LOCK_OPEN = {"/api/me", "/api/me/logout", "/api/logout", "/api/info"}
 
 
 def via_ingress(request: Request) -> bool:
-    """The request really comes through Home Assistant ingress (the Supervisor proxy)."""
+    """The request really comes through Home Assistant ingress (the Supervisor proxy) – the raw connection address on
+    purpose: a trusted reverse proxy (setting trusted_proxies, e.g. the NGINX app) is never ingress, whatever it sends."""
     return bool(request.client and request.client.host == INGRESS_IP)
 
 

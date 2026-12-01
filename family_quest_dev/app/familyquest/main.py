@@ -117,7 +117,8 @@ def create_app(settings: Settings | None = None, fq: FamilyQuest | None = None) 
             resp = await call_next(request)
             resp.headers["Cache-Control"] = "no-store"
             return resp
-        # Inside the add-on: without the direct-access option only Home Assistant ingress may talk to us.
+        # Inside the add-on: without the direct-access option only Home Assistant ingress may talk to us. These checks
+        # ask who connects (Home Assistant Core, ingress) and stay on the raw address – not loginlog.client_ip().
         if settings.ha_enabled and not settings.direct_access:
             host = request.client.host if request.client else ""
             if host != INGRESS_IP:

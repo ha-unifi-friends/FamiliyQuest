@@ -40,6 +40,8 @@ def _host(fq):
 async def planer_ws(websocket: WebSocket, token: str = "", parent: str = "") -> None:
     fq = websocket.app.state.fq
     settings = fq.settings
+    # the INGRESS_IP checks here are about who connects (Home Assistant ingress) and stay on the raw connection address
+    # on purpose – a trusted reverse proxy only changes who the client is (loginlog.client_ip), never «through ingress»
     if settings.ha_enabled and not settings.direct_access and (websocket.client and websocket.client.host) != INGRESS_IP:
         await websocket.close(code=4403)
         return
