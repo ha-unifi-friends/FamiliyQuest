@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2-dev.18
+
+- Fix: NGINX block allows all private home networks by default (no more 403 from other VLANs); shows who may come in
+
 ## 1.2.2-dev.17
 
 - Fix: Sign in with Home Assistant behind HTTPS uses the same origin

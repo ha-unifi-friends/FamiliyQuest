@@ -122,19 +122,35 @@ def nginx_names(s) -> tuple[str, str]:
     return f"nginx_proxy_default_familyquest_{ch}.conf", f"/familyquest-{ch}/"
 
 
+# who may come in through NGINX when the parents set no allowed networks: every private range – a home network with
+# VLANs (e.g. phones in 192.168.10.x, Home Assistant in 192.168.35.x) is common, Home Assistant's own subnet is too
+# narrow – and fc00::/7 for the IPv6 ULA addresses (fd…) of the devices. Never the internet.
+PRIVATE_NETS = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "fc00::/7"]
+
+
 def _nginx_allow(networks: list[str]) -> list[str]:
-    """allow lines for NGINX from the network lists (a range becomes its CIDR blocks)."""
+    """allow lines for NGINX from the network lists, IPv4 and IPv6 (a range becomes its CIDR blocks). A network that
+    is the whole internet (0.0.0.0/0, ::/0) is left out – the block is for the home network only."""
     out = []
     for n in networks:
         try:
+            n = str(n).strip()
             if "-" in n:
                 a, b = (ipaddress.ip_address(x.strip()) for x in n.split("-", 1))
-                out += [str(x) for x in ipaddress.summarize_address_range(a, b)]
+                nets = list(ipaddress.summarize_address_range(a, b))
             else:
-                out.append(str(ipaddress.ip_network(n, strict=False)))
+                nets = [ipaddress.ip_network(n, strict=False)]
         except (ValueError, TypeError):
             continue
+        out += [str(x) for x in nets if x.prefixlen > 0]
     return list(dict.fromkeys(out))
+
+
+def nginx_allow(fq) -> tuple[list[str], str]:
+    """Who the NGINX block lets in, and from where: the app's own allowed networks («allowed»), else every private
+    network («private»)."""
+    own = _nginx_allow(fq.db.get_setting("allowed_networks") or [])
+    return (own, "allowed") if own else (list(PRIVATE_NETS), "private")
 
 
 def nginx_snippet(fq, acc: dict) -> dict:
@@ -150,8 +166,7 @@ def nginx_snippet(fq, acc: dict) -> dict:
     prefix = path.rstrip("/")
     target = f"{acc['hostname']}:{INTERNAL_PORT}" if acc.get("hostname") else (
         f"{acc['ips'][0]}:{acc.get('port') or INTERNAL_PORT}" if acc.get("ips") else f"127.0.0.1:{INTERNAL_PORT}")
-    nets = _nginx_allow(fq.db.get_setting("allowed_networks") or []) or _nginx_allow(acc.get("networks") or []) \
-        or ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
+    nets, source = nginx_allow(fq)
     lines = ["# Family Quest behind the NGINX app of Home Assistant – made by Family Quest",
              "# (parent area › Settings › Link for tablets and phones). Only the home network may come in:",
              "# Family Quest is then only protected by the PIN of the profiles.",
@@ -176,8 +191,8 @@ def nginx_snippet(fq, acc: dict) -> dict:
              "    proxy_buffering off;",
              "    client_max_body_size 512m;",
              "}", ""]
-    return {"text": "\n".join(lines), "path": path, "target": target, "networks": nets, "file": file,
-            "default_path": default_path}
+    return {"text": "\n".join(lines), "path": path, "target": target, "networks": nets, "source": source,
+            "file": file, "default_path": default_path}
 
 
 _PANEL: dict = {}
@@ -479,7 +494,8 @@ async def nginx_status(fq, with_probe: bool = True) -> dict:
            "installed": None, "running": False, "state": None, "version": None, "domain": "", "domain_matches": None,
            "customize_active": None, "customize_default": "", "default_matches": None, "default_missing": None,
            "undo": fq.db.get_setting(UNDO_KEY) is not None, "error": None, "message": "",
-           "proxy_trusted": proxy_trusted(fq), "proxy_net": netfilter.SUPERVISOR_NET}
+           "proxy_trusted": proxy_trusted(fq), "proxy_net": netfilter.SUPERVISOR_NET,
+           "allow": fs["snippet"]["networks"], "allow_source": fs["snippet"]["source"]}
     job = restart_job(fq) or {}
     out.update(restarting=bool(job.get("running")), restart_error=job.get("error") if not job.get("running") else None)
     try:
@@ -505,7 +521,8 @@ async def nginx_status(fq, with_probe: bool = True) -> dict:
     out["reachable"] = out["test"] in ("ok", "active")
     # «active» only with the trusted proxy too: without it Family Quest blocks everybody who comes through NGINX
     out["ready"] = out["reachable"] and out["proxy_trusted"]
-    # the block is set up but the App URL changed since: «Update HTTPS» rewrites the file and restarts
+    # the block is set up but no longer what Family Quest would write (the App URL or the allowed networks changed
+    # since – the whole file is compared): «Update HTTPS» rewrites the file and restarts
     out["needs_update"] = bool(out["https"] and fs["file_ours"] and not fs["file_current"])
     return out
 
@@ -573,7 +590,11 @@ async def nginx_setup(fq, overwrite: bool = False, who: str = "", check_proxies=
             proxies = check_proxies(proxies) if check_proxies else netfilter.parse(proxies)
         acc = await home_access(s)
         out = nginx_snippet(fq, acc)
-        w = await asyncio.to_thread(write_snippet, fq, out, overwrite)          # (a) – 409 before NGINX is touched
+        # our own generated file (its first line, NGINX_MARK) from an earlier setup or version – e.g. with a narrower
+        # allow list – is simply rewritten; only a file of someone else needs the overwrite question
+        f = share_dir(s) / out["file"]
+        mine = f.is_file() and not f.is_symlink() and (await asyncio.to_thread(_read, f) or "").startswith(NGINX_MARK)
+        w = await asyncio.to_thread(write_snippet, fq, out, overwrite or mine)  # (a) – 409 before NGINX is touched
         steps["file"] = {"ok": True, "changed": w["written"], "path": w["path"]}
         if w["written"]:
             log.info("HTTPS setup (%s): wrote %s", who or "parent", w["path"])

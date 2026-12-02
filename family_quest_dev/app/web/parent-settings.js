@@ -261,19 +261,39 @@ function linkSection() {
 }
 
 // ---------------------------------------------------------------- HTTPS through the NGINX app: banner, setup, undo
+/** «Access from the network» (the network filter) further down the settings: open its fold and go there. */
+function openNetworkFilter() {
+  const d = document.querySelector('details.set-fold[data-set="network"]');
+  if (!d) return;
+  d.open = true;
+  setTimeout(() => d.scrollIntoView({ block: "start", behavior: "smooth" }), 50);
+}
+
+/** Who the NGINX block lets in (its allow lines) and where that comes from: the allowed networks of the app, else
+ *  every private network – with a link to the network filter, where the allowed networks are set. */
+function allowDetail(st, before) {
+  const nets = st.allow || [];
+  if (!nets.length) return null;
+  return h("span.https-allow", h("code", { translate: "no" }, nets.join(", ")), " – ",
+    st.allow_source === "allowed" ? T("from: allowed networks") : T("from: private networks (no allowed networks set)"), " · ",
+    h("a", { href: "#network", onclick: e => { e.preventDefault(); if (before) before(); openNetworkFilter(); } }, T("Change in the network filter")));
+}
+
 /** The banner at the top of «Link for tablets and phones» for an https App URL (not Nabu Casa): HTTPS works – or not
  *  yet, with the big «Set up HTTPS» button; «Update HTTPS» when the App URL changed after the setup. */
 function httpsBanner(el, st, { setup, undo }) {
   if (!st || !st.https || st.nabu) { el.hidden = true; return; }
   const url = h("a", { href: st.public_url, target: "_blank", rel: "noopener", translate: "no" }, st.public_url);
   const undoBtn = st.undo ? h("button.btn.small.ghost", { type: "button", onclick: undo }, "↩ ", T("Undo")) : "";
+  const allow = allowDetail(st);
+  const allowLine = allow ? h("p.small", "🏠 ", T("Home network (allow):"), " ", allow) : "";
   let cls, body;
   if (st.restarting) {
     cls = "info";
     body = [h("p.https-title", "⏳ ", T("NGINX is restarting …"))];
   } else if (st.needs_update) {
     cls = "warn";
-    body = [h("p.https-title", "⚠️ ", T("The App URL changed – the HTTPS block is outdated")),
+    body = [h("p.https-title", "⚠️ ", T("The HTTPS block is outdated – the App URL or the allowed networks changed")), allowLine,
       h("div.row.wrap", h("button.btn", { type: "button", onclick: setup }, "🔄 ", T("Update HTTPS")), undoBtn)];
   } else if (!st.proxy_trusted && (st.reachable || (st.file_current && st.customize_active))) {
     // NGINX passes the requests on, but Family Quest only sees the NGINX app's address: the network filter blocks all
@@ -284,11 +304,13 @@ function httpsBanner(el, st, { setup, undo }) {
     cls = "ok";
     body = [h("p.https-title", "✅ ", T("HTTPS active"), " – ", url),
       st.test === "active" ? h("p.small", "🔒 ", T("HTTPS works only in the home network ✓")) : "",
+      allowLine,
+      allow ? h("p.small.muted", T("A phone gets «403 Forbidden»? Its network is not in this list – add it to the allowed networks, then «Update HTTPS».")) : "",
       undoBtn ? h("div.row.wrap", undoBtn) : ""];
   } else if (st.test === "unreachable" && st.file_current && st.customize_active && st.running) {
     cls = "info";
     body = [h("p.https-title", "❔ ", T("HTTPS is set up, but Home Assistant cannot reach the address itself")),
-      h("p.small", T("Open the link on a device in the home network to check it:"), " ", url),
+      h("p.small", T("Open the link on a device in the home network to check it:"), " ", url), allowLine,
       h("div.row.wrap", h("button.btn.small.ghost", { type: "button", onclick: setup }, "🔧 ", T("Check again")), undoBtn)];
   } else {
     cls = "warn";
@@ -339,6 +361,7 @@ async function httpsSetupDialog({ onDone, openManual }) {
       : null;
     list.replaceChildren(
       row(step("file", st.file_current ? "ok" : "todo"), T("File in /share"), fileName, !res && !st.file_current ? [" – ", st.file_exists && !st.file_ours ? T("exists with other content – will be replaced after a question") : T("will be written")] : ""),
+      st.allow && st.allow.length ? row("ok", T("Who may come in"), T("Home network (allow):"), " ", allowDetail(st, () => m.close())) : "",
       row(st.installed === false ? "bad" : step("restart", st.running ? "ok" : st.installed ? "todo" : "warn"), T("NGINX app installed and running"),
         st.installed === false ? installLink() : st.version ? h("span", { translate: "no" }, "v" + st.version) : "",
         !res && st.installed && !st.running ? [" – ", T("will be started")] : ""),
