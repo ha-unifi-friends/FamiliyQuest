@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2-beta.17
+
+- Fix: «Sign in with Home Assistant» behind the HTTPS proxy opened http on port 8123 (Safari: no secure connection) - it now opens the Home Assistant login at the same https address
+
 ## 1.2.2-beta.16
 
 - HTTPS setup also adds the NGINX app (172.30.32.0/23) to the trusted proxies - without it everyone behind NGINX was blocked; Undo removes it again

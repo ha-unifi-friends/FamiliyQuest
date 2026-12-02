@@ -88,8 +88,14 @@ async def browser_base(fq, app: str) -> str:
     runs on the Home Assistant machine) with Home Assistant's port and https from the Supervisor (default 8123, http)."""
     if (url := fq.db.get_setting("ha_app_login_url")):
         return url
+    p = urlsplit(app)
+    pub = urlsplit(fq.db.get_setting("public_url") or "")
+    if p.scheme == "https" or (pub.netloc and (pub.scheme, pub.netloc) == (p.scheme, p.netloc)):
+        # behind a TLS proxy (e.g. the NGINX app: https://ha.example.org/familyquest/): Home Assistant is at the root of
+        # the same origin – never its own port (plain http there, the browser would try https and fail)
+        return f"{p.scheme}://{p.netloc}"
     panel = await _panel(fq)
-    host = urlsplit(app).hostname or "homeassistant.local"
+    host = p.hostname or "homeassistant.local"
     host = f"[{host}]" if ":" in host else host
     return f"{'https' if panel.get('ssl') else 'http'}://{host}:{int(panel.get('port') or 8123)}"
 
