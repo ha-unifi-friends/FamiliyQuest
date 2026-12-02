@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2-dev.17
+
+- Fix: Sign in with Home Assistant behind HTTPS uses the same origin
+
 ## 1.2.2-dev.16
 
 - HTTPS setup adds the trusted proxy, restarts NGINX after answering, blocked-page hint

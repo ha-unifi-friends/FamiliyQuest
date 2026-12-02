@@ -613,6 +613,8 @@ Nabu Casa only reaches Home Assistant itself (port 8123), not the app's own port
 app URL therefore only leads to the Home Assistant login – QR codes, posters, guest links and tablets without
 a Home Assistant login do not work there. Family Quest warns before saving such an address.
 
+**«Sign in with Home Assistant» behind HTTPS:** when the app is opened through https (e.g. `https://ha.example.org/familyquest/`), the Home Assistant login opens at the root of the same address (`https://ha.example.org`) – not on port 8123. If Safari says it cannot make a secure connection when signing in, update the app, or enter `https://<your domain>` under Settings › «Sign in with Home Assistant».
+
 **Troubleshooting: «Access from this network is not allowed – 172.30.33.x»** (or another `172.30.32.x`/`172.30.33.x`
 address) behind the NGINX app: Family Quest sees the address of the NGINX app instead of your device, because
 `172.30.32.0/23` is not among the trusted proxies – with *allowed networks* set, everybody coming through NGINX is
