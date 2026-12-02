@@ -282,3 +282,26 @@ def test_never_exchanges_at_an_address_from_the_request(client, fake_ha, monkeyp
     state = parse_qs(urlsplit(r.json()["url"]).query)["state"][0]
     assert evil.post("/api/ha-auth/finish", json={"code": "code-mia", "state": state, "nonce": r.json()["nonce"]}).status_code == 200
     assert set(fake_ha["hosts"]) == {"https://ha.example.org:8443"}
+
+
+def test_behind_https_proxy_the_login_is_the_same_origin(fake_ha):
+    """Behind the NGINX app (https://ha.yota.ch/familyquest-beta/) Home Assistant is at the root of the same origin –
+    never http on port 8123 (Safari: «no secure connection»). The code is still only exchanged internally."""
+    import asyncio
+    from fastapi.testclient import TestClient
+    from familyquest.main import create_app
+    from familyquest.settings import BUILTIN_PACKS, Settings
+    import tempfile, pathlib
+    with tempfile.TemporaryDirectory() as d:
+        s = Settings(data_dir=pathlib.Path(d), packs_dirs=[BUILTIN_PACKS], ha_enabled=False, ha_url="", ha_token=None,
+                     secret=b"x" * 32, version="test", direct_access=True)
+        with TestClient(create_app(s), base_url="https://ha.yota.ch") as c:
+            fq = c.app.state.fq
+            run = lambda co: asyncio.run(co)
+            assert run(haauth.browser_base(fq, "https://ha.yota.ch/familyquest-beta/")) == "https://ha.yota.ch"
+            assert run(haauth.browser_base(fq, "http://192.168.35.35:8098/")) == "http://192.168.35.35:8123"
+            fq.db.set_setting("public_url", "http://fq.home.arpa/familyquest/")
+            assert run(haauth.browser_base(fq, "http://fq.home.arpa/familyquest/")) == "http://fq.home.arpa"
+            fq.db.set_setting("ha_app_login_url", "https://ha.example.org")        # the parents' address still wins
+            assert run(haauth.browser_base(fq, "https://ha.yota.ch/familyquest-beta/")) == "https://ha.example.org"
+            assert "https://ha.yota.ch" not in run(haauth.server_bases(fq))      # never an address from the request

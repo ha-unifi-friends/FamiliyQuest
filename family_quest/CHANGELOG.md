@@ -2,6 +2,8 @@
 
 ## 1.2.2 (in preparation)
 
+- **Sign in with Home Assistant behind HTTPS:** the Home Assistant login now opens at the same https address
+  (e.g. `https://ha.example.org`) instead of port 8123, which failed with «no secure connection».
 - **License:** from this version on Family Quest is published under the Business Source License 1.1 – free for
   families and other non-commercial use (also on your own Home Assistant or server), commercial use and hosting for
   others only with a separate license; every version becomes open source (MPL 2.0) four years after its release.
