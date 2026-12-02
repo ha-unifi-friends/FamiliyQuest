@@ -1801,15 +1801,27 @@ async def nginx_setup(body: NginxSetupIn, request: Request, me: dict = Parent) -
     if not body.confirm:
         raise HTTPException(400, _t("Please confirm the changes in the NGINX app first"))
     fq = app_of(request)
-    return await _nginx_run(lambda: setup(fq, overwrite=body.overwrite, who=str(me.get("name") or "")))
+    # 172.30.32.0/23 into the trusted proxies: the same checks as PUT /public-access (lock-out included)
+    check = lambda nets: _clean_public_access(fq, request, {"trusted_proxies": nets})["trusted_proxies"]   # noqa: E731
+    return await _nginx_run(lambda: setup(fq, overwrite=body.overwrite, who=str(me.get("name") or ""), check_proxies=check))
 
 
 @router.post("/nginx-undo")
 async def nginx_undo(request: Request, me: dict = Parent) -> dict:
-    """customize.active of the NGINX app back to its value before the setup, then restart it."""
+    """customize.active of the NGINX app back to its value before the setup (and the trusted proxy the setup added),
+    then restart it – in the background, after this answer."""
     from ..netinfo import nginx_undo as undo
     fq = app_of(request)
-    return await _nginx_run(lambda: undo(fq, who=str(me.get("name") or "")))
+    via = _via_nginx(request)
+    r = await _nginx_run(lambda: undo(fq, who=str(me.get("name") or "")))
+    return {**r, "via_nginx": via}
+
+
+def _via_nginx(request: Request) -> bool:
+    """This request comes from the Home Assistant network but not through ingress – i.e. through the NGINX app: after
+    an undo this page is no longer reachable at its address."""
+    host = request.client.host if request.client else ""
+    return host != INGRESS_IP and netfilter.allowed(host, [netfilter.SUPERVISOR_NET])
 
 
 # ---------------------------------------------------------------- Home Assistant / Family Planer

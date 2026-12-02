@@ -125,7 +125,7 @@ function isNabuCasa(v) {
 
 function linkSection() {
   const pub = h("input", { type: "url", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("App URL") });
-  const proxies = h("input", { type: "text", spellcheck: false, autocomplete: "off", translate: "no", placeholder: "172.30.32.0/23", "aria-label": T("Trusted proxies") });
+  const proxies = h("input", { type: "text", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("Trusted proxies") });   // no placeholder: a grey 172.30.32.0/23 looked like a saved value
   const qr = h("div.qr-box"), warn = h("div"), shown = h("p.small.link-now", { translate: "no" }), msg = h("p.small.bad", { role: "alert", hidden: true });
   const autoHint = h("span.hint"), detected = h("div.row.wrap.small", { hidden: true }), proxyTip = h("div.row.wrap.small");
   const back = h("button.btn.small.ghost", { type: "button", hidden: true }, "↺ ", T("Back to automatic"));
@@ -133,12 +133,25 @@ function linkSection() {
   let d = {}, link = "";
   const banner = h("div.https-banner", { role: "status", hidden: true });
   const httpsWanted = u => /^https:/i.test(u || "") && !isNabuCasa(u);
+  let polls = 0, pollTimer = null;      // the NGINX app restarts in the background: the banner asks again every 2 s
   const loadStatus = async () => {
+    clearTimeout(pollTimer);
     if (!httpsWanted(d.public_url)) { banner.hidden = true; return null; }
     let st;
-    try { st = await api("parent/nginx-status"); } catch { banner.hidden = true; return null; }
-    httpsBanner(banner, st, { setup: () => httpsSetupDialog({ onDone: loadStatus, openManual }), undo: () => httpsUndo(loadStatus) });
+    try { st = await api("parent/nginx-status"); }
+    catch {           // while NGINX restarts, a page that comes through it gets no answer at all («Load failed»)
+      if (polls > 0 && polls-- > 0) { pollTimer = setTimeout(loadStatus, 2000); return null; }
+      banner.hidden = true; return null;
+    }
+    if (st.restarting) { if (!polls) polls = 30; if (polls-- > 0) pollTimer = setTimeout(loadStatus, 2000); }
+    else polls = 0;
+    httpsBanner(banner, st, { setup: () => httpsSetupDialog({ onDone: refresh, openManual }), undo: () => httpsUndo(refresh, banner) });
     return st;
+  };
+  // after setup / undo: the trusted proxies may have changed (172.30.32.0/23 added or removed) – the form shows them
+  const refresh = async () => {
+    try { show(await api("parent/direct-access")); } catch {}
+    return loadStatus();
   };
   const openManual = () => { help.open = true; loadHelp(); help.scrollIntoView({ block: "start", behavior: "smooth" }); };
   const draw = () => {
@@ -177,7 +190,7 @@ function linkSection() {
       if (P.appLink || (P.info && P.info.via_ha)) P.appLink = { ...(P.appLink || {}), public_url: r.public_url || null };   // the ⭐ app link (QR dialog) at once – no restart
       if (help.open) loadHelp();
       // a new https App URL: the HTTPS setup comes up at once – without it the QR code leads nowhere
-      if (httpsWanted(r.public_url) && r.public_url !== before) httpsSetupDialog({ onDone: loadStatus, openManual });
+      if (httpsWanted(r.public_url) && r.public_url !== before) httpsSetupDialog({ onDone: refresh, openManual });
       else loadStatus(); }
     catch (e) { msg.hidden = false; msg.textContent = e.message; }
   };
@@ -255,10 +268,18 @@ function httpsBanner(el, st, { setup, undo }) {
   const url = h("a", { href: st.public_url, target: "_blank", rel: "noopener", translate: "no" }, st.public_url);
   const undoBtn = st.undo ? h("button.btn.small.ghost", { type: "button", onclick: undo }, "↩ ", T("Undo")) : "";
   let cls, body;
-  if (st.needs_update) {
+  if (st.restarting) {
+    cls = "info";
+    body = [h("p.https-title", "⏳ ", T("NGINX is restarting …"))];
+  } else if (st.needs_update) {
     cls = "warn";
     body = [h("p.https-title", "⚠️ ", T("The App URL changed – the HTTPS block is outdated")),
       h("div.row.wrap", h("button.btn", { type: "button", onclick: setup }, "🔄 ", T("Update HTTPS")), undoBtn)];
+  } else if (!st.proxy_trusted && (st.reachable || (st.file_current && st.customize_active))) {
+    // NGINX passes the requests on, but Family Quest only sees the NGINX app's address: the network filter blocks all
+    cls = "warn";
+    body = [h("p.https-title", "⚠️ ", T("Family Quest does not trust the NGINX app yet – everyone is blocked")),
+      h("div.row.wrap", h("button.btn.big", { type: "button", onclick: setup }, "🔧 ", T("Set up HTTPS")), undoBtn)];
   } else if (st.ready) {
     cls = "ok";
     body = [h("p.https-title", "✅ ", T("HTTPS active"), " – ", url),
@@ -305,7 +326,9 @@ async function httpsSetupDialog({ onDone, openManual }) {
     : T("The App URL does not lead to Family Quest yet.");
   const draw = (res, running) => {
     const sp = res ? res.steps || {} : {};
-    const step = (k, fallback) => running ? "run" : sp[k] ? (sp[k].ok ? "ok" : k === "test" || k === "restart" ? "bad" : "warn") : fallback;
+    // running without a result: the setup request is on its way; with one: only the restart and the test are left
+    const step = (k, fallback) => running && (!res || k === "restart" || k === "test") ? "run"
+      : sp[k] ? (sp[k].ok ? "ok" : k === "test" || k === "restart" ? "bad" : "warn") : fallback;
     const test = res && res.probe ? res.probe.state : st.test;
     const dom = sp.domain ? sp.domain : { ok: st.domain_matches, value: st.domain, want: st.host };
     const domainDetail = dom.ok === false
@@ -323,6 +346,8 @@ async function httpsSetupDialog({ onDone, openManual }) {
         defDetail || (!res && !st.customize_active ? T("will be switched on (customize › active)") : ""),
         !defDetail && !res && st.default_missing ? h("div", I18N.tr(T("customize › default is empty – will be set to {0}")).replace("{0}", "nginx_proxy_default*.conf")) : ""),
       row(domainDetail ? "warn" : step("domain", st.domain_matches ? "ok" : "todo"), T("Domain matches"), domainDetail || (st.domain ? h("span", { translate: "no" }, st.domain) : "")),
+      row(step("proxy", st.proxy_trusted ? "ok" : "todo"), T("Trusted proxy (NGINX app)"), h("code", { translate: "no" }, st.proxy_net || "172.30.32.0/23"),
+        !res && !st.proxy_trusted ? [" – ", T("will be added")] : ""),
       row(running ? "run" : test === "ok" || test === "active" ? "ok" : test === "unreachable" ? "warn" : res ? "bad" : "todo", T("Test"), testText(test)));
   };
   const what = () => {
@@ -330,6 +355,7 @@ async function httpsSetupDialog({ onDone, openManual }) {
     if (!st.file_current) items.push(h("li", I18N.tr(T("Write the NGINX block to {0}")).replace("{0}", "/share/" + st.file)));
     if (!st.customize_active) items.push(h("li", T("NGINX app: switch on «Custom configuration» (customize › active)")));
     if (st.default_missing) items.push(h("li", I18N.tr(T("NGINX app: set customize › default to {0} (it is empty)")).replace("{0}", "nginx_proxy_default*.conf")));
+    if (!st.proxy_trusted) items.push(h("li", I18N.tr(T("Family Quest: add {0} to the trusted proxies")).replace("{0}", st.proxy_net || "172.30.32.0/23")));
     items.push(h("li", T("Restart the NGINX app (everything behind it is offline for a few seconds)")));
     changes.replaceChildren(h("p", h("strong", T("What Family Quest changes:"))), h("ul.small", ...items),
       h("p.small", T("Nothing else in the NGINX app changes: domain, certificate, servers, Cloudflare and HSTS stay as they are.")),
@@ -351,20 +377,51 @@ async function httpsSetupDialog({ onDone, openManual }) {
     try { r = await api("parent/nginx-setup", { method: "POST", body: { confirm: true, overwrite } }); }
     catch (e) {
       cancel.disabled = false;
-      if (e.status === 409 && !overwrite) {
+      if (e.status === 409 && !overwrite && /exists/i.test(e.message)) {
         note.replaceChildren();
         draw(null, false);
         if (await confirmDialog(I18N.tr(T("{0} exists already with other content. Replace it? Your own changes in it are lost.")).replace("{0}", "/share/" + st.file), { ok: T("Overwrite"), danger: true })) return run(true);
         go.disabled = false;
         return;
       }
-      draw(null, false);
-      note.replaceChildren(h("p.warn-text", "✗ ", e.message), h("p.small", T("The manual way still works:"), " ", manualBtn()));
-      go.disabled = false;
-      return;
+      if (e.status) {
+        draw(null, false);
+        note.replaceChildren(h("p.warn-text", "✗ ", e.message), h("p.small", T("The manual way still works:"), " ", manualBtn()));
+        go.disabled = false;
+        return;
+      }
+      r = { restarting: true, steps: {} };   // no answer at all («Load failed»): the connection broke – wait for NGINX
     }
     cancel.disabled = false;
     if (r.result === "not_installed") { st.installed = false; draw(null, false); note.replaceChildren(h("p.warn-text", T("First install the NGINX app – then open this dialog again."))); return; }
+    if (r.restarting) {
+      // the NGINX app restarts after the answer – this page may come through it: wait until it is back
+      note.replaceChildren(h("p", "⏳ ", T("NGINX is restarting …")));
+      draw(r, true);
+      let fin;
+      try { fin = await waitForNginx(); }
+      catch (e) {
+        note.replaceChildren(h("p.warn-text", "✗ ", e.message),
+          h("p.small", h("button.btn.small", { type: "button", onclick: () => location.reload() }, "↻ ", T("Reload page")), " ", manualBtn()));
+        go.hidden = true;
+        cancel.replaceChildren(T("Close"));
+        return;
+      }
+      st = fin;
+      const sp = r.steps || {};
+      r = { ...r, probe: fin.probe, steps: { ...sp,
+        restart: { ok: fin.running && !fin.restart_error, changed: true, state: fin.state },
+        proxy: { ...(sp.proxy || {}), ok: fin.proxy_trusted },
+        test: { ok: fin.reachable, ...(fin.probe || {}) } } };
+      r.ok = Object.values(r.steps).every(x => x.ok);
+      if (fin.restart_error) {
+        draw(r, false);
+        note.replaceChildren(h("p.warn-text", "✗ ", fin.restart_error), h("p.small", T("The manual way still works:"), " ", manualBtn()));
+        go.hidden = true;
+        cancel.replaceChildren(T("Close"));
+        return;
+      }
+    }
     draw(r, false);
     const test = r.probe && r.probe.state;
     note.replaceChildren(r.ok
@@ -378,10 +435,43 @@ async function httpsSetupDialog({ onDone, openManual }) {
   go.onclick = () => run(!!st.file_ours);
 }
 
-async function httpsUndo(after) {
+/** After setup / undo the NGINX app restarts in the background: GET nginx-status every 2 s, up to 60 s, until it is
+ *  done. No answer at all («Load failed», «Failed to fetch») means NGINX is still restarting – this page may come
+ *  through it; only after the time is up is the last error shown. */
+async function waitForNginx(seconds = 60) {
+  const end = Date.now() + seconds * 1000;
+  let last = null;
+  while (Date.now() < end) {
+    await new Promise(ok => setTimeout(ok, 2000));
+    try { const st = await api("parent/nginx-status"); if (!st.restarting) return st; last = null; }
+    catch (e) { last = e; }
+  }
+  throw new Error(last && last.status ? last.message : I18N.tr(T("The NGINX app did not answer in time")));
+}
+
+async function httpsUndo(after, banner) {
   if (!(await confirmDialog(T("Switch «Custom configuration» of the NGINX app back off and restart it? The App URL then no longer works over HTTPS."), { ok: T("Undo"), danger: true }))) return;
-  try { await api("parent/nginx-undo", { method: "POST" }); toast(T("Undone – the NGINX app was restarted"), "good"); }
-  catch (e) { toast(e.message, "bad"); }
+  let r;
+  try { r = await api("parent/nginx-undo", { method: "POST" }); }
+  catch (e) {
+    if (e.status) { toast(e.message, "bad"); after && after(); return; }
+    r = { restarting: true };                 // no answer: the connection broke – wait for NGINX like after an answer
+  }
+  if (r.via_nginx) {
+    // this page came through the NGINX app: without the custom configuration its address leads nowhere any more
+    banner.className = "https-banner info";
+    banner.replaceChildren(h("p.https-title", "↩ ", T("Undone – this page came through the NGINX app and is no longer reachable at this address. Open Family Quest in Home Assistant.")));
+    banner.hidden = false;
+    return;
+  }
+  if (r.restarting) {
+    httpsBanner(banner, { https: true, restarting: true }, {});
+    try {
+      const st = await waitForNginx();
+      if (st.restart_error) toast(st.restart_error, "bad");
+      else toast(T("Undone – the NGINX app was restarted"), "good");
+    } catch (e) { toast(e.message, "bad"); }
+  }
   after && after();
 }
 
