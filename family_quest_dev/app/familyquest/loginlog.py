@@ -3,8 +3,8 @@
 IP (client_ip – the one place that tells who the client is, also for the network filter and the guest networks):
 through Home Assistant ingress every request comes from the Supervisor proxy (172.30.32.2); Home Assistant passes the
 real address in X-Forwarded-For. Behind a reverse proxy the parents entered as trusted (Settings › Link for tablets,
-e.g. the NGINX app of Home Assistant) the same. From every other client these headers are ignored – anybody could
-send them – and the connection's address is used.
+e.g. the entry «NGINX app»: only the NGINX app's own address, looked up at runtime – netinfo.expand_proxies) the same.
+From every other client these headers are ignored – anybody could send them – and the connection's address is used.
 Device: the UniFi integration has a device_tracker per client with the attributes ip, mac, host_name – the
 app mirrors the Home Assistant states (planer host), so the device is looked up there.
 Successful logins are logged too: they tell who normally logs in from an address.
@@ -22,12 +22,14 @@ _SCOPE_KEY = "fq.client_ip"
 
 
 def trusted_proxies(request) -> list[str]:
-    """The reverse proxies the parents trust (setting trusted_proxies) – [] without an app (tests with a fake request)."""
+    """The reverse proxies the parents trust (setting trusted_proxies) as networks – the entry «NGINX app» becomes the
+    NGINX app's current address(es); [] without an app (tests with a fake request)."""
     fq = getattr(getattr(getattr(request, "app", None), "state", None), "fq", None)
     if fq is None:
         return []
     try:
-        return list(fq.db.get_setting("trusted_proxies") or [])
+        from .netinfo import expand_proxies
+        return expand_proxies(fq.settings, fq.db.get_setting("trusted_proxies") or [])
     except Exception:  # noqa: BLE001 – never fail a request because of the setting
         return []
 
@@ -53,8 +55,11 @@ def _ip(v: str) -> str | None:
 
 def forwarded_ip(host: str, headers, proxies: list[str]) -> str:
     """The client behind trusted proxies: X-Forwarded-For (else X-Real-IP), read from the right – every proxy appends
-    the address it saw, so the right-most address that is not one of the trusted proxies (nor a proxy of Home Assistant
-    itself) is the client; what stands further left could have been sent by the client itself."""
+    the address it saw, so the right-most address that is not one of the trusted proxies is the client; what stands
+    further left could have been sent by the client itself. The addresses of Home Assistant's own network
+    (SUPERVISOR_INTERNAL) are skipped only through ingress (`host` is the Supervisor proxy) – behind any other proxy
+    an address in 172.30.32.x/33.x is an app of Home Assistant that is not trusted, and so the client."""
+    ingress = host == INGRESS_IP
     parts = [x.strip() for x in (headers.get("x-forwarded-for") or "").split(",") if x.strip()]
     if not parts and (real := (headers.get("x-real-ip") or "").strip()):
         parts = [real]
@@ -62,7 +67,7 @@ def forwarded_ip(host: str, headers, proxies: list[str]) -> str:
         ip = _ip(raw)
         if ip is None:                                      # not an address: a proxy never writes that – stop here
             return host
-        if ip.startswith(SUPERVISOR_INTERNAL) or (proxies and netfilter.allowed(ip, proxies)):
+        if (ingress and ip.startswith(SUPERVISOR_INTERNAL)) or (proxies and netfilter.allowed(ip, proxies)):
             continue
         return ip
     if parts:                                               # only proxies: the left-most is the first one

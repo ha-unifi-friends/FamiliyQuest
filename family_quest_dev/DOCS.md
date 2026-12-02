@@ -516,20 +516,30 @@ Parent area › Settings › **📱 Link for tablets and phones**:
   `?`/`#`; the address always ends with `/`. **↺ Back to automatic** = the direct access again
   (`http://<IP of Home Assistant>:<port>/`). When you open the parent area through a trusted proxy, the address it
   reports is offered («Detected: … – Use it»); it is never taken by itself.
-- **Trusted proxies** (e.g. `172.30.32.0/23`, the Home Assistant network the NGINX app comes from): behind a proxy
-  every request comes from the proxy. Only from these addresses Family Quest reads `X-Forwarded-For` (else
-  `X-Real-IP`) and takes the right-most address that is not a trusted proxy – the device's real address for the
-  network filter, the guest networks, the login log and the device names. From every other client these headers are
-  ignored, so nobody can pretend to be in the home network. Home Assistant ingress stays as it was, and the Home
-  Assistant user headers are only ever trusted through ingress – never from a proxy. Saving proxies that would make
-  your own device an address outside the parent networks is refused. The field is empty until you save a value (no
-  grey example that could look like one) – **+ 172.30.32.0/23** fills it in for the NGINX app.
+- **Trusted proxies**: behind a proxy every request comes from the proxy. Only from these addresses Family Quest reads
+  `X-Forwarded-For` (else `X-Real-IP`) and takes the right-most address that is not a trusted proxy – the device's
+  real address for the network filter, the guest networks, the login log and the device names. From every other
+  client these headers are ignored, so nobody can pretend to be in the home network. Home Assistant ingress stays as
+  it was, and the Home Assistant user headers are only ever trusted through ingress – never from a proxy. Saving
+  proxies that would make your own device an address outside the parent networks is refused (also when the network
+  lists change in the same save: each is checked against the new value of the other).
+  For the NGINX app tap **+ NGINX app**: it shows as «✓ NGINX app (172.30.33.x)». This trusts **only the NGINX app**
+  (stored as `core-nginx-proxy`) – not the whole Home Assistant network `172.30.32.0/23`, where Home Assistant Core
+  and apps with host network (`172.30.32.1`) and every other app would be trusted too and could claim any address.
+  Family Quest looks up the NGINX app's address itself – from the Supervisor (the NGINX app's `ip_address`), else by
+  DNS of `core-nginx-proxy` – and asks again every 60 seconds (it can change after a restart of the NGINX app or of
+  Home Assistant); requests never wait for it, they use the last known address. Your own addresses and networks
+  (e.g. `10.0.0.2` for another proxy, or `172.30.32.0/23` typed by hand) still work as before. Behind a trusted
+  proxy an address of the Home Assistant network (`172.30.32.x`/`172.30.33.x`) in `X-Forwarded-For` counts as the
+  client – only through Home Assistant ingress are those Home Assistant's own proxies.
 - **🔧 Set up HTTPS (automatic)** – as soon as an `https` App URL is saved (not Nabu Casa), the dialog
   **Set up HTTPS** opens by itself, and a banner at the top of the section shows the state: «✅ HTTPS active», «🔒 HTTPS
   works only in the home network ✓» (NGINX answers and refuses Home Assistant itself – its `allow`/`deny`), or
   «⚠️ HTTPS not set up yet – the QR code does not work yet» with the button **🔧 Set up HTTPS**. HTTPS only counts
-  as active when `172.30.32.0/23` is a trusted proxy too – otherwise the banner says «⚠️ Family Quest does not trust
-  the NGINX app yet – everyone is blocked». The dialog shows a checklist with the live state – *File in /share*,
+  as active when the NGINX app is a trusted proxy too – otherwise the banner says «⚠️ Family Quest does not trust
+  the NGINX app yet – everyone is blocked» – and only with direct access on (`direct_access`: the NGINX app reaches
+  Family Quest through it; without it the banner says «Direct access must be on» and the setup is refused). The
+  dialog shows a checklist with the live state – *File in /share*,
   *Who may come in*, *NGINX app installed and running*, *«Custom configuration» on*, *Domain matches*, *Trusted proxy
   (NGINX app)*, *Test* – and says exactly what will change. Only after **Set up now** Family Quest:
   1. writes its block to `/share/nginx_proxy_default_familyquest.conf` (its own block from an earlier setup or version
@@ -539,8 +549,10 @@ Parent area › Settings › **📱 Link for tablets and phones**:
      the `default` include sits inside the Home Assistant server block; `servers` is for whole server blocks and is
      not used). It sends the NGINX app's full options back with only these values changed. If `default` holds
      another pattern that does not include our file, it is **not** changed – the dialog says what to set;
-  3. adds `172.30.32.0/23` to the trusted proxies when they do not cover it yet (an existing list is kept, with the
-     same checks as saving by hand – a change that would lock you out is refused before anything changes);
+  3. adds **NGINX app** to the trusted proxies when they do not cover it yet (an existing list is kept, with the
+     same checks as saving by hand – a change that would lock you out is refused before anything changes). A
+     `172.30.32.0/23` that an earlier 1.2.2 setup added is replaced by «NGINX app» the next time the status is shown
+     or the setup runs (one you typed yourself stays);
   4. restarts the NGINX app (starts it when it is stopped) – whenever something changed, or when the test does not
      find the block yet. The restart starts about a second **after** the answer: the parent area may itself be open
      through the NGINX app (e.g. `https://ha.example.org/…`), and a restart inside the request would cut it («Load
@@ -548,7 +560,9 @@ Parent area › Settings › **📱 Link for tablets and phones**:
      app runs again – no answer in between is expected; only after the time is up it shows the error with
      **↻ Reload page**;
   5. tests `<App URL>api/info`: Family Quest answers (✓), NGINX answers with 403 (✓ – the block is in use and only
-     lets the home network in; Family Quest itself runs inside Home Assistant), Home Assistant / 404 (✗ not in use),
+     lets the home network in; Family Quest itself runs inside Home Assistant), Family Quest's own 403 (✗ «NGINX
+     passes the requests on, but Family Quest refuses them» with its reason – e.g. direct access off or the network
+     filter), Home Assistant / 404 (✗ not in use),
      no answer (the own domain is often not reachable from inside – then Family Quest asks the NGINX app directly in
      the Home Assistant network, `core-nginx-proxy:443` with your domain as name; otherwise open the link on a device
      at home).
@@ -556,9 +570,16 @@ Parent area › Settings › **📱 Link for tablets and phones**:
   **Who may come in:** the block lets in only the networks of its `allow` lines, everybody else gets nginx's own
   «403 Forbidden». The checklist (*Who may come in*) and the banner (*Home network (allow)*) show them, where they
   come from, and a link to the network filter (Settings › 🛡️ Access from the network):
-  - with *allowed networks* (Whole app) set: exactly those, IPv4 and IPv6 (`0.0.0.0/0` and `::/0` are never written);
+  - with *allowed networks* (Whole app) set: exactly those, IPv4 and IPv6 (`0.0.0.0/0` and `::/0` are never written),
+    plus the *guest networks* (Family Quest's network filter still limits guests to the guest page and the games);
   - without: every private network – `192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12` and `fc00::/7` (IPv6 ULA,
-    `fd…` addresses). Never the internet.
+    `fd…` addresses) – plus the global IPv6 prefixes of Home Assistant's own networks (from the Supervisor, e.g.
+    `2a02:…:100::/64`; link-local `fe80::` never; a single DHCPv6 address counts as its `/64`), because phones mostly
+    use their global IPv6 address, and guest networks outside these ranges. Never the internet. When your provider
+    changes the IPv6 prefix, the banner offers **🔄 Update HTTPS**.
+  - always first: `deny 172.30.32.0/23` and `deny fd0c:ac1e:2100::/48` – the Home Assistant network itself
+    (`172.16.0.0/12` covers it). Otherwise a tunnel app (e.g. Cloudflared) that forwards to the NGINX app would let
+    the internet in, since its requests come from that network.
 
   Home networks with VLANs are common (e.g. UniFi: phones in 192.168.10.x, Home Assistant in 192.168.35.x) – older
   versions only let Home Assistant's own subnet in, so phones in another VLAN got «403 Forbidden». If a phone still
@@ -566,24 +587,34 @@ Parent area › Settings › **📱 Link for tablets and phones**:
   then **🔄 Update HTTPS**.
 
   When the App URL or the allowed networks change later (or the block in `/share` comes from an older version), the
-  banner offers **🔄 Update HTTPS**: it rewrites the block and restarts the NGINX app. **↩ Undo** (in the banner) sets `customize` › `active` – and `default`, when Family Quest filled it in – back
-  to what they were before, takes `172.30.32.0/23` out of the trusted proxies when the setup added it, and restarts
-  the NGINX app (also after the answer); the file in `/share` stays (without `customize` it is not read). If the
-  parent area was open through the NGINX app, that address no longer leads to Family Quest afterwards – open it in
-  Home Assistant. Every change is written to the app's log.
+  banner offers **🔄 Update HTTPS**: it rewrites the block and restarts the NGINX app. **↩ Undo** (in the banner)
+  sets `customize` › `active` – and `default`, when Family Quest filled it in – back to what they were before, and
+  removes Family Quest's own block from `/share` (only a file whose first line is Family Quest's header – never a
+  file of someone else). Removing the file matters when `customize` was already on before the setup: NGINX reads
+  every `nginx_proxy_default*.conf` as long as it is there. «NGINX app» leaves the trusted proxies when the setup
+  added it – unless the block stays active (the file could not be removed), so the devices behind NGINX are not
+  blocked. The NGINX app is restarted only when it runs **and** something it reads changed (after the answer, like
+  the setup); a stopped NGINX app is never started by «Undo». If the parent area was open through the NGINX app, that
+  address no longer leads to Family Quest afterwards – open it in Home Assistant. Every change is written to the
+  app's log.
 
-  **Why the manager role:** reading the NGINX app's state works with the normal rights of an app; changing another
-  app's options and restarting it needs the Supervisor role `manager` (`hassio_role: manager` in the app's
-  configuration – Home Assistant shows it on the app page). Family Quest uses it only for the NGINX app
-  (`core_nginx_proxy`) and only on your request: it never changes the domain, certificate, key, `servers`,
-  `use_ssl_backend`, Cloudflare or HSTS, and never touches any other app. The role would technically allow more
-  (managing apps, backups and Home Assistant itself through the Supervisor API) – Family Quest has no code that does.
-  An older app version without the role gets «The app needs the manager role – update the app»; the manual way
-  below still works.
+  **Why the manager role, and how it is limited:** reading the NGINX app's state works with the normal rights of an
+  app; changing another app's options and restarting it needs the Supervisor role `manager` (`hassio_role: manager`
+  in the app's configuration – Home Assistant shows it on the app page). *What the role technically allows:* through
+  the Supervisor API an app with `manager` may read every app's info and options (including passwords stored there),
+  change options of other apps, start, stop, restart, install and update apps, and read most of the system state.
+  *What Family Quest does with it:* only on your request, only the NGINX app (`core_nginx_proxy`): read its info,
+  change `customize` › `active` / `default`, restart it (and start it during the setup when it is stopped). It never
+  changes the domain, certificate, key, `servers`, `use_ssl_backend`, Cloudflare or HSTS. *Limited in code:* every
+  Supervisor call goes through one helper with a fixed list of allowed paths – `/addons/self/info`, `/network/info`,
+  `/core/info` (read-only), and `/addons/core_nginx_proxy/info`, `…/options`, `…/restart`, `…/start`. Any other path
+  (for example `/addons/core_mosquitto/info` – another app's options) raises an error before a request is sent, and
+  the HTTP client checks every request once more. An older app version without the role gets «The app needs the
+  manager role – update the app»; the manual way below still works.
 - **🔒 Over HTTPS (NGINX app)** – the manual way (fallback, e.g. without the manager role): the NGINX block, filled in with the path of the app URL and the app's host
   name in the Home Assistant network (internal port 8099), with `allow` for your home network (the *allowed networks*
   of the app, else every private network – see *Who may come in* above) and `deny all`:
-  1. Save the app URL and add `172.30.32.0/23` to the trusted proxies.
+  1. Save the app URL and add the NGINX app to the trusted proxies (**+ NGINX app**).
   2. Put the block into `/share/nginx_proxy_default_familyquest.conf` (beta and dev: their own file, see below):
      **📋 Copy** it, or **💾 Write file to /share** (after a confirmation; if the file exists with other content, a
      second confirmation asks before it is overwritten – Family Quest never overwrites it silently and only ever
@@ -595,7 +626,9 @@ Parent area › Settings › **📱 Link for tablets and phones**:
 `allow`/`deny` lines for your home network and never open the address to the internet without them. The option
 `direct_access` must stay on (the NGINX app reaches the app inside Home Assistant); to use only HTTPS, empty the port
 8099 under the app's *Network* settings. «Sign in with Home Assistant» in the app works at the app URL too
-(NGINX passes the `Host`).
+(NGINX passes the `Host`); in the parent settings of «Sign in with Home Assistant» the automatic address and **Test**
+use the App URL when the parent area is open through the NGINX app (e.g. `https://ha.example.org`, not
+`http://ha.example.org:8123`).
 
 **Stable, beta and dev side by side:** each channel is its own app (own data, settings, host name and host port:
 stable 8099, beta 8098, dev 8097 – inside Home Assistant always 8099), so each can have its own app URL behind
@@ -629,9 +662,9 @@ a Home Assistant login do not work there. Family Quest warns before saving such 
 
 **Troubleshooting: «Access from this network is not allowed – 172.30.33.x»** (or another `172.30.32.x`/`172.30.33.x`
 address) behind the NGINX app: Family Quest sees the address of the NGINX app instead of your device, because
-`172.30.32.0/23` is not among the trusted proxies – with *allowed networks* set, everybody coming through NGINX is
+the NGINX app is not among the trusted proxies – with *allowed networks* set, everybody coming through NGINX is
 then blocked. Open the parent area through Home Assistant (sidebar) › Settings › **📱 Link for tablets and phones**,
-tap **+ 172.30.32.0/23** under *Trusted proxies* and **✓ Save** – or run **🔧 Set up HTTPS**, which adds it. The
+tap **+ NGINX app** under *Trusted proxies* and **✓ Save** – or run **🔧 Set up HTTPS**, which adds it. The
 blocked page says so itself when the refused address is in `172.30.32.0/23` and the request carries
 `X-Forwarded-For` (the API answer has the same `hint`). It is only a hint: nothing is trusted by itself and the
 filter does not change.
