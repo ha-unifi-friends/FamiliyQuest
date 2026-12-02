@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2-dev.16
+
+- HTTPS setup adds the trusted proxy, restarts NGINX after answering, blocked-page hint
+
 ## 1.2.2-dev.15
 
 - Automatic HTTPS setup of the NGINX app (checklist, one confirmation, restart, test, undo); Supervisor role manager
