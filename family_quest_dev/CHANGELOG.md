@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2-dev.19
+
+- HTTPS review fixes: trust only the NGINX app, Supervisor calls limited, HA network denied in the block, guests and IPv6, safer undo, better probe
+
 ## 1.2.2-dev.18
 
 - Fix: NGINX block allows all private home networks by default (no more 403 from other VLANs); shows who may come in

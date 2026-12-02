@@ -443,6 +443,9 @@ details.game-sec[open] > summary h2::before { content: "▾"; }
 .file-name { overflow-wrap: anywhere; }
 /* HTTPS through the NGINX app: the banner of «Link for tablets and phones» and the setup dialog (parent-settings.js) */
 .https-banner { border-radius: 14px; padding: 12px 14px; margin-bottom: 14px; border: 2px solid var(--line); }
+/* the trusted proxy «NGINX app» (core-nginx-proxy) next to the field: a chip with its remove button */
+.proxy-chip { background: var(--good-bg); color: var(--good-text); }
+.proxy-chip .btn { min-height: 0; padding: 0 6px; margin-left: 2px; line-height: 1.4; }
 .https-banner.ok { border-color: var(--good); background: var(--good-bg); }
 .https-banner.warn { border-color: var(--warn); }
 .https-banner.info { border-color: var(--accent); }
