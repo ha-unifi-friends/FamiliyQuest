@@ -60,18 +60,13 @@ def test_ha_panel_link(client, monkeypatch):
     assert client.get("/api/ha-panel").json() == {}            # outside Home Assistant: no link
     import familyquest.netinfo as ni
 
-    class R:
-        def __init__(self, d): self.d = d
-        def json(self): return {"data": self.d}
+    import httpx
 
-    class C:
-        def __init__(self, **k): pass
-        async def __aenter__(self): return self
-        async def __aexit__(self, *a): pass
-        async def get(self, path):
-            return R({"slug": "8fb20791_family_quest_beta"} if "addons" in path else {"port": 8123, "ssl": False})
+    def supervisor(req):                                  # through the Supervisor helper (netinfo._sup, allow-listed paths)
+        d = {"slug": "8fb20791_family_quest_beta"} if "addons" in req.url.path else {"port": 8123, "ssl": False}
+        return httpx.Response(200, json={"result": "ok", "data": d})
 
-    monkeypatch.setattr(ni.httpx, "AsyncClient", C)
+    monkeypatch.setattr(ni, "_TRANSPORT", httpx.MockTransport(supervisor))
     monkeypatch.setattr(ni, "_PANEL", {})
     client.app.state.fq.settings.ha_token = "x"
     try:
