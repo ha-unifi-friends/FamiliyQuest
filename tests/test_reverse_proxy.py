@@ -632,6 +632,76 @@ def test_nginx_setup_existing_file_needs_overwrite(client, sup):
     assert client.post("/api/parent/nginx-setup", json={"confirm": True, "overwrite": True}, headers=ph).json()["ok"]
 
 
+def _allows(text: str, ip: str) -> bool:
+    """Would NGINX let `ip` in: its allow lines before «deny all», read with ipaddress."""
+    import ipaddress
+    addr = ipaddress.ip_address(ip)
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if ln == "deny all;":
+            return False
+        if ln.startswith("allow "):
+            net = ipaddress.ip_network(ln[6:].rstrip(";"), strict=False)
+            if net.version == addr.version and addr in net:
+                return True
+    return False
+
+
+def _dev_fresh(client, sup, monkeypatch):
+    """A fresh Dev install: Home Assistant at 192.168.35.35, no settings at all, the App URL of the user."""
+    from familyquest import channel
+    monkeypatch.setattr(channel, "_channel", "dev")
+    monkeypatch.setattr(client.app.state.fq.settings, "entity_prefix", "family_quest_dev")
+    _fake_access(monkeypatch, ips=["192.168.35.35"], networks=["192.168.35.0/24"], hostname="a0d7b954-family-quest-dev")
+    sup.options["domain"] = "ha.yota.ch"
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    assert not fq.db.get_setting("allowed_networks") and not fq.db.get_setting("trusted_proxies")
+    _https(client, ph, "https://ha.yota.ch/familyquest-dev/")
+    return ph, client.app.state.fq.settings.share_dir / "nginx_proxy_default_familyquest_dev.conf"
+
+
+def test_fresh_dev_install_lets_a_phone_in_another_vlan_in(client, sup, monkeypatch):
+    """End to end: empty settings, «Set up now» – the phone at 192.168.10.82 (home Wi-Fi VLAN) may come in, while
+    Home Assistant sits at 192.168.35.35. The internet stays outside."""
+    ph, f = _dev_fresh(client, sup, monkeypatch)
+    r = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert r["result"] == "restarting" and r["steps"]["file"]["changed"]
+    _bg(client, sup)
+    text = f.read_text()
+    assert "location /familyquest-dev/ {" in text
+    for ip in ("192.168.10.82", "192.168.35.35", "10.0.0.5", "172.20.1.2", "fd29:1234::82"):
+        assert _allows(text, ip), ip
+    for ip in ("8.8.8.8", "2a00:1450::1", "100.64.0.1"):
+        assert not _allows(text, ip), ip
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["file_current"] and not d["needs_update"] and d["allow_source"] == "private"
+
+
+def test_old_narrow_dev_file_is_outdated_and_rewritten_without_a_question(client, sup, monkeypatch):
+    """A block of an older version (only Home Assistant's own subnet): out of date, «Update HTTPS», and the setup
+    rewrites it without the overwrite question – it is our own file (its header comment)."""
+    ph, f = _dev_fresh(client, sup, monkeypatch)
+    old = netinfo.nginx_snippet(client.app.state.fq, {"hostname": "a0d7b954-family-quest-dev"})["text"]
+    old = old.replace("    allow 192.168.0.0/16;\n    allow 10.0.0.0/8;\n    allow 172.16.0.0/12;\n    allow fc00::/7;\n",
+                      "    allow 192.168.35.0/24;\n")
+    assert "allow 192.168.35.0/24;" in old and old.startswith(netinfo.NGINX_MARK)
+    f.write_text(old)
+    sup.options["customize"]["active"] = True
+    assert not _allows(old, "192.168.10.82")
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["file_ours"] and not d["file_current"] and d["needs_update"] is True
+    r = client.post("/api/parent/nginx-setup", json={"confirm": True, "overwrite": False}, headers=ph)
+    assert r.status_code == 200 and r.json()["steps"]["file"]["changed"]
+    _bg(client, sup)
+    assert _allows(f.read_text(), "192.168.10.82") and "192.168.35.0/24" not in f.read_text()
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["needs_update"] is False
+    # a file of someone else still needs the question
+    f.write_text("# my own block\n")
+    assert client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).status_code == 409
+    assert f.read_text() == "# my own block\n"
+
+
 def test_nginx_setup_without_manager_role(client, sup):
     ph, _, _ = setup_family(client)
     _https(client, ph)

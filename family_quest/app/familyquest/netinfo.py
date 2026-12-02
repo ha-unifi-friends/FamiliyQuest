@@ -590,7 +590,11 @@ async def nginx_setup(fq, overwrite: bool = False, who: str = "", check_proxies=
             proxies = check_proxies(proxies) if check_proxies else netfilter.parse(proxies)
         acc = await home_access(s)
         out = nginx_snippet(fq, acc)
-        w = await asyncio.to_thread(write_snippet, fq, out, overwrite)          # (a) – 409 before NGINX is touched
+        # our own generated file (its first line, NGINX_MARK) from an earlier setup or version – e.g. with a narrower
+        # allow list – is simply rewritten; only a file of someone else needs the overwrite question
+        f = share_dir(s) / out["file"]
+        mine = f.is_file() and not f.is_symlink() and (await asyncio.to_thread(_read, f) or "").startswith(NGINX_MARK)
+        w = await asyncio.to_thread(write_snippet, fq, out, overwrite or mine)  # (a) – 409 before NGINX is touched
         steps["file"] = {"ok": True, "changed": w["written"], "path": w["path"]}
         if w["written"]:
             log.info("HTTPS setup (%s): wrote %s", who or "parent", w["path"])
