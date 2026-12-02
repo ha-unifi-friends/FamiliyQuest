@@ -32,6 +32,18 @@ from .settings import WEB_DIR, Settings, load_settings
 log = logging.getLogger("familyquest")
 
 
+def _proxy_hint(request: Request, ip: str) -> str | None:
+    """A blocked address from the Home Assistant network (not ingress) with X-Forwarded-For: almost surely the NGINX app
+    in front of Family Quest, not trusted yet – Family Quest only sees its address. Only a hint for the parents:
+    nothing is trusted by itself and nothing about the filter changes."""
+    if ip == INGRESS_IP or not request.headers.get("x-forwarded-for") or not netfilter.allowed(ip, [netfilter.SUPERVISOR_NET]):
+        return None
+    proxies = loginlog.trusted_proxies(request)
+    if proxies and netfilter.allowed(ip, proxies):
+        return None
+    return _t("Family Quest only sees the address of a proxy (e.g. the NGINX app). In the parent area › Settings › Link for tablets and phones, add 172.30.32.0/23 to the trusted proxies.")  # noqa: E501
+
+
 def create_app(settings: Settings | None = None, fq: FamilyQuest | None = None) -> FastAPI:
     settings = settings or (fq.settings if fq else load_settings())
     logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -131,11 +143,14 @@ def create_app(settings: Settings | None = None, fq: FamilyQuest | None = None) 
             await asyncio.to_thread(netfilter.log_blocked, app.state.fq, ip, loginlog.device(app.state.fq, ip))
             msg = {"app": _t("Access from this network is not allowed"), "parent": _t("The parent area cannot be opened from this network"),
                    "guest": "Guest network: only games with an invitation (QR code) are open"}[reason]
+            hint = _proxy_hint(request, ip)
             if request.url.path.startswith("/api/"):
-                return JSONResponse({"detail": msg}, status_code=403)
+                return JSONResponse({"detail": msg, **({"hint": hint} if hint else {})}, status_code=403)
             return HTMLResponse(f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
                                 f"<title>Family Quest</title><body style='font-family:system-ui;text-align:center;padding:40px'>"
-                                f"<h1>🔒</h1><p>{msg}.</p><p style='color:#888'>{html_escape(ip)}</p>", status_code=403)
+                                f"<h1>🔒</h1><p>{msg}.</p><p style='color:#888'>{html_escape(ip)}</p>"
+                                + (f"<p style='max-width:34em;margin:1em auto'>{html_escape(hint)}</p>" if hint else ""),
+                                status_code=403)
         resp = await call_next(request)
         if request.url.path.startswith("/api/") and "no-store" not in resp.headers.get("Cache-Control", ""):
             resp.headers["Cache-Control"] = "no-store"       # (an answer may say more, e.g. «private, no-store»)

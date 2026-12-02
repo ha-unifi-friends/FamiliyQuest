@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.2-beta.16
+
+- HTTPS setup also adds the NGINX app (172.30.32.0/23) to the trusted proxies - without it everyone behind NGINX was blocked; Undo removes it again
+- NGINX restarts only after the answer: the dialog shows «NGINX is restarting …» and waits - no more «Load failed» when the parent area itself is opened through NGINX
+- Blocked page: a hint when Family Quest only sees the address of a proxy
+
 ## 1.2.2-beta.15
 
 - HTTPS set up automatically: after saving an https App URL a dialog shows a checklist and, with one confirmation, writes the NGINX block, switches on the custom configuration of the NGINX app, restarts it and tests the address - with Undo

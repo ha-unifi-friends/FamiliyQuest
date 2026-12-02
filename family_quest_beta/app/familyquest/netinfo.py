@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import netfilter
 from .i18n import _t
 
 INTERNAL_PORT = 8099                    # the port of the app inside the Home Assistant network (ingress_port)
@@ -223,9 +224,13 @@ NGINX_SLUG = "core_nginx_proxy"
 NGINX_LINK = f"/hassio/addon/{NGINX_SLUG}/info"          # the NGINX app in Home Assistant (install / configure)
 NGINX_HOST = "core-nginx-proxy"                          # its name in the Home Assistant network (slug, - for _)
 NGINX_MARK = "# Family Quest behind the NGINX app of Home Assistant"   # first line of our block: the file is ours
-UNDO_KEY = "nginx_undo"     # {"active": <before>, "default": {"absent", "value"}} – what the setup changed, for «Undo»
+# {"active": <before>, "default": {"absent", "value"}, "proxy": true} – what the setup changed, for «Undo»
+UNDO_KEY = "nginx_undo"
 _TRANSPORT = None                                        # tests: an httpx.MockTransport for Supervisor and probes
 _SLEEP = asyncio.sleep                                   # tests: no waiting
+RESTART_DELAY = 1.0     # seconds between the answer of setup/undo and the restart: the answer must reach the browser first
+_JOBS: dict[int, dict] = {}                              # the restart running in the background, per app (id of fq)
+_TASKS: set = set()                                      # strong references: a task without one may be collected
 STANDARD_DEFAULT = "nginx_proxy_default*.conf"           # the NGINX app's own customize.default
 WAIT_START = 30                                          # seconds the NGINX app may take to start after a restart
 
@@ -392,6 +397,69 @@ def write_snippet(fq, out: dict, overwrite: bool) -> dict:
     return {"ok": True, "path": str(f), "written": True}
 
 
+def proxy_trusted(fq) -> bool:
+    """Are the NGINX app's addresses (the whole Home Assistant network 172.30.32.0/23) among the trusted proxies? Without
+    it Family Quest only sees the NGINX app's own address – the network filter then blocks everybody behind it."""
+    want = ipaddress.ip_network(netfilter.SUPERVISOR_NET)
+    for n in fq.db.get_setting("trusted_proxies") or []:
+        try:
+            if "-" in str(n):
+                a, b = (ipaddress.ip_address(x.strip()) for x in str(n).split("-", 1))
+                if a.version == 4 and a <= want[0] and want[-1] <= b:
+                    return True
+            elif want.subnet_of(ipaddress.ip_network(str(n), strict=False)):
+                return True
+        except (ValueError, TypeError):
+            continue
+    return False
+
+
+def restart_job(fq) -> dict | None:
+    """The restart of the NGINX app that setup / undo started in the background (None: none since the app started)."""
+    return _JOBS.get(id(fq))
+
+
+def _spawn(coro) -> None:
+    t = asyncio.get_running_loop().create_task(coro)
+    _TASKS.add(t)
+    t.add_done_callback(_TASKS.discard)
+
+
+_SPAWN = _spawn                                          # tests: collect the coroutine and run it when they want
+
+
+async def _restart_later(fq, state: str | None, who: str, what: str) -> None:
+    """The restart after the answer: the parent area itself may come through NGINX (e.g. https://ha.example.org/…) –
+    restarting it inside the request cut that very request («Load failed»). Waits until the app runs and answers."""
+    job = _JOBS[id(fq)]
+    try:
+        await _SLEEP(RESTART_DELAY)
+        async with _supervisor(fq.settings, timeout=90) as c:
+            job["state"] = await _restart(c, state)
+        log.info("HTTPS %s (%s): NGINX app restarted (%s)", what, who or "parent", job["state"])
+        if job["state"] == "started" and what == "setup":
+            job["probe"] = await _probe_after_start(fq)
+    except SupervisorError as e:
+        job["error"] = supervisor_message(e)
+        log.warning("HTTPS %s (%s): restart of the NGINX app failed: %s", what, who or "parent", job["error"])
+    except Exception as e:  # noqa: BLE001 – the job must always end, the parents wait for it
+        job["error"] = type(e).__name__
+        log.exception("HTTPS %s: restart of the NGINX app failed", what)
+    finally:
+        job["running"] = False
+
+
+def _schedule_restart(fq, state: str | None, who: str, what: str) -> None:
+    _JOBS[id(fq)] = {"running": True, "what": what, "state": None, "error": None}
+    _SPAWN(_restart_later(fq, state, who, what))
+
+
+def _busy(fq) -> None:
+    job = restart_job(fq)
+    if job and job.get("running"):
+        raise FileRefused(409, _t("The NGINX app is restarting right now – wait a moment"))
+
+
 def _default_matches(default: str, file: str) -> bool:
     """Does customize.default of the NGINX app include our file (it is a glob in /share, e.g. nginx_proxy_default*.conf)?"""
     return any(fnmatch.fnmatchcase(file, g.strip().removeprefix("/share/")) for g in str(default or "").split() if g.strip())
@@ -410,7 +478,10 @@ async def nginx_status(fq, with_probe: bool = True) -> dict:
            "file_ours": fs["file_ours"], "path": fs["snippet"]["path"], "addon_link": NGINX_LINK,
            "installed": None, "running": False, "state": None, "version": None, "domain": "", "domain_matches": None,
            "customize_active": None, "customize_default": "", "default_matches": None, "default_missing": None,
-           "undo": fq.db.get_setting(UNDO_KEY) is not None, "error": None, "message": ""}
+           "undo": fq.db.get_setting(UNDO_KEY) is not None, "error": None, "message": "",
+           "proxy_trusted": proxy_trusted(fq), "proxy_net": netfilter.SUPERVISOR_NET}
+    job = restart_job(fq) or {}
+    out.update(restarting=bool(job.get("running")), restart_error=job.get("error") if not job.get("running") else None)
     try:
         async with _supervisor(s) as c:
             info = await _nginx_info(c)
@@ -428,9 +499,12 @@ async def nginx_status(fq, with_probe: bool = True) -> dict:
                    default_missing=not str(cust.get("default") or "").strip())
     elif out["error"] is None:
         out["installed"] = False
-    out["probe"] = await probe(fq) if with_probe and url else {"state": "none"}
+    # while the NGINX app restarts there is nothing to test (the UI waits for «restarting» to end)
+    out["probe"] = await probe(fq) if with_probe and url and not out["restarting"] else {"state": "none"}
     out["test"] = out["probe"].get("state")
-    out["ready"] = out["test"] in ("ok", "active")
+    out["reachable"] = out["test"] in ("ok", "active")
+    # «active» only with the trusted proxy too: without it Family Quest blocks everybody who comes through NGINX
+    out["ready"] = out["reachable"] and out["proxy_trusted"]
     # the block is set up but the App URL changed since: «Update HTTPS» rewrites the file and restarts
     out["needs_update"] = bool(out["https"] and fs["file_ours"] and not fs["file_current"])
     return out
@@ -464,22 +538,39 @@ async def _probe_after_start(fq) -> dict:
     return res
 
 
-async def nginx_setup(fq, overwrite: bool = False, who: str = "") -> dict:
+def _remember(fq, undo: dict) -> None:
+    """What the setup changed, for «Undo» – a second setup keeps the first «before» (before Family Quest touched it)."""
+    prev = fq.db.get_setting(UNDO_KEY)
+    fq.db.set_setting(UNDO_KEY, {**undo, **(prev if isinstance(prev, dict) else {})})
+
+
+async def nginx_setup(fq, overwrite: bool = False, who: str = "", check_proxies=None) -> dict:
     """HTTPS through the NGINX app in one go – only after the parents confirmed (the API checks confirm):
     (a) our block into /share (a different file only with overwrite), (b) customize.active on, and customize.default
     = nginx_proxy_default*.conf when it is missing or empty – the full options, only these values changed, the values
-    before kept for «Undo», (c) another customize.default is not touched (a warning when it does not include our file), (d) restart the NGINX app (start when stopped) – whenever something changed, or the
-    test does not find the block yet, (e) wait until it runs, then test the App URL.
+    before kept for «Undo», (c) another customize.default is not touched (a warning when it does not include our file),
+    (p) 172.30.32.0/23 into the trusted proxies when it is not covered yet – checked by `check_proxies` (the checks of
+    PUT /public-access, the lock-out check included) before anything changes, (d) restart the NGINX app (start when
+    stopped) – whenever something changed, or the test does not find the block yet. The restart runs in the background
+    about a second after the answer (the parent area may itself come through NGINX): the answer says restarting, the
+    UI then waits on GET /nginx-status (restarting, then the test).
     Raises SupervisorError / FileRefused; returns the steps with their result."""
     url = fq.db.get_setting("public_url") or ""
     if not _is_https_app(url):
         raise FileRefused(400, _t("First save an https App URL (not Nabu Casa)"))
+    _busy(fq)
     s = fq.settings
     steps: dict = {}
     async with _supervisor(s, timeout=90) as c:
         info = await _nginx_info(c)
         if info is None:
             return {"ok": False, "result": "not_installed", "addon_link": NGINX_LINK, "steps": steps}
+        # (p) checked first – a refusal (lock-out) changes nothing at all
+        proxies = list(fq.db.get_setting("trusted_proxies") or [])
+        add_proxy = not proxy_trusted(fq)
+        if add_proxy:
+            proxies = proxies + [netfilter.SUPERVISOR_NET]
+            proxies = check_proxies(proxies) if check_proxies else netfilter.parse(proxies)
         acc = await home_access(s)
         out = nginx_snippet(fq, acc)
         w = await asyncio.to_thread(write_snippet, fq, out, overwrite)          # (a) – 409 before NGINX is touched
@@ -489,6 +580,11 @@ async def nginx_setup(fq, overwrite: bool = False, who: str = "") -> dict:
         opt = dict(info.get("options") or {})
         cust = dict(opt.get("customize") or {})
         changed = w["written"]
+        if add_proxy:                                                            # (p) – remembered at once for «Undo»
+            await asyncio.to_thread(fq.db.set_setting, "trusted_proxies", proxies)
+            await asyncio.to_thread(_remember, fq, {"proxy": True})
+            log.info("HTTPS setup (%s): %s added to the trusted proxies", who or "parent", netfilter.SUPERVISOR_NET)
+        steps["proxy"] = {"ok": True, "changed": add_proxy, "value": netfilter.SUPERVISOR_NET}
         # (b) only customize.active – and customize.default when it is missing or empty (the NGINX app's standard
         # value, the include inside the Home Assistant server block: our block is a location). servers stays.
         new_cust, undo = dict(cust), {}
@@ -501,11 +597,10 @@ async def nginx_setup(fq, overwrite: bool = False, who: str = "") -> dict:
             undo["default"] = {"absent": "default" not in cust, "value": cust.get("default")}
         if new_cust != cust:
             await _sup(c, "POST", f"/addons/{NGINX_SLUG}/options", {"options": {**opt, "customize": new_cust}})
-            prev = fq.db.get_setting(UNDO_KEY)
-            # a second setup keeps the first «before» (the state before Family Quest touched anything)
-            await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, {**undo, **(prev if isinstance(prev, dict) else {})})
             log.info("HTTPS setup (%s): NGINX app customize %s → %s", who or "parent",
-                     {k: cust.get(k) for k in undo}, {k: new_cust[k] for k in undo})
+                     {k: cust.get(k) for k in ("active", "default") if k in undo},
+                     {k: new_cust[k] for k in ("active", "default") if k in undo})
+            await asyncio.to_thread(_remember, fq, undo)
             changed = True
         steps["active"] = {"ok": True, "changed": "active" in undo}
         cust = new_cust
@@ -517,30 +612,49 @@ async def nginx_setup(fq, overwrite: bool = False, who: str = "") -> dict:
         steps["domain"] = {"ok": bool(domain) and domain == host, "value": domain, "want": host}
         state = info.get("state")
         must = changed or state != "started"
+        before = None
         if not must:
             before = await probe(fq)
             must = before.get("state") not in ("ok", "active")
-        if must:                                                                 # (d) + (e)
-            state = await _restart(c, state)
-            log.info("HTTPS setup (%s): NGINX app restarted (%s)", who or "parent", state)
-        steps["restart"] = {"ok": state == "started", "changed": must, "state": state}
-    res = await _probe_after_start(fq) if state == "started" else await probe(fq)
-    steps["test"] = {"ok": res.get("state") in ("ok", "active"), **res}
+    if must:                                                                     # (d): after the answer
+        _schedule_restart(fq, state, who, "setup")
+        steps["restart"] = {"ok": True, "changed": True, "state": state, "scheduled": True}
+        ok = all(st.get("ok") for st in steps.values())
+        return {"ok": ok, "result": "restarting", "restarting": True, "steps": steps}
+    steps["restart"] = {"ok": True, "changed": False, "state": state}
+    steps["test"] = {"ok": True, **before}
     ok = all(st.get("ok") for st in steps.values())
-    return {"ok": ok, "result": "ok" if ok else "incomplete", "steps": steps, "probe": res}
+    return {"ok": ok, "result": "ok" if ok else "incomplete", "restarting": False, "steps": steps, "probe": before}
+
+
+async def _undo_proxy(fq, prev: dict, who: str) -> bool:
+    """172.30.32.0/23 out of the trusted proxies – only when the setup added it (a value of the parents stays)."""
+    if not prev.get("proxy"):
+        return False
+    proxies = list(fq.db.get_setting("trusted_proxies") or [])
+    if netfilter.SUPERVISOR_NET not in proxies:
+        return False
+    proxies.remove(netfilter.SUPERVISOR_NET)
+    await asyncio.to_thread(fq.db.set_setting, "trusted_proxies", proxies)
+    log.info("HTTPS undo (%s): %s removed from the trusted proxies", who or "parent", netfilter.SUPERVISOR_NET)
+    return True
 
 
 async def nginx_undo(fq, who: str = "") -> dict:
     """«Undo»: customize.active of the NGINX app back to what it was before the setup – and customize.default, when the
-    setup filled it in (full options, only these values), then restart the NGINX app. Our file in /share stays (without customize it is not read)."""
+    setup filled it in (full options, only these values) – and 172.30.32.0/23 out of the trusted proxies, when the setup
+    added it; then restart the NGINX app (in the background, after the answer – like the setup). Our file in /share
+    stays (without customize it is not read)."""
     prev = fq.db.get_setting(UNDO_KEY)
     if not isinstance(prev, dict):
         raise FileRefused(400, _t("Nothing to undo"))
+    _busy(fq)
     async with _supervisor(fq.settings, timeout=90) as c:
         info = await _nginx_info(c)
         if info is None:
+            removed = await _undo_proxy(fq, prev, who)
             await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, None)
-            return {"ok": True, "result": "not_installed", "addon_link": NGINX_LINK}
+            return {"ok": True, "result": "not_installed", "addon_link": NGINX_LINK, "proxy_removed": removed}
         opt = dict(info.get("options") or {})
         cust = dict(opt.get("customize") or {})
         new_cust = dict(cust)
@@ -555,7 +669,7 @@ async def nginx_undo(fq, who: str = "") -> dict:
         if new_cust != cust:
             await _sup(c, "POST", f"/addons/{NGINX_SLUG}/options", {"options": {**opt, "customize": new_cust}})
             log.info("HTTPS undo (%s): NGINX app customize %s → %s", who or "parent", cust, new_cust)
-        state = await _restart(c, info.get("state"))
-        log.info("HTTPS undo (%s): NGINX app restarted (%s)", who or "parent", state)
+    removed = await _undo_proxy(fq, prev, who)
     await asyncio.to_thread(fq.db.set_setting, UNDO_KEY, None)
-    return {"ok": state == "started", "result": "undone", "state": state}
+    _schedule_restart(fq, info.get("state"), who, "undo")
+    return {"ok": True, "result": "undone", "restarting": True, "proxy_removed": removed}
