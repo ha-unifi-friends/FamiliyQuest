@@ -416,8 +416,22 @@ def sup(client, monkeypatch, tmp_path):
     monkeypatch.setattr(netinfo, "_SLEEP", no_wait)
     fake = FakeSupervisor()
     monkeypatch.setattr(netinfo, "_TRANSPORT", httpx.MockTransport(fake))
+    # the restart after setup / undo runs in the background: collected here, run by _bg (on the app's own loop)
+    fake.pending = []
+    monkeypatch.setattr(netinfo, "_SPAWN", fake.pending.append)
+    monkeypatch.setattr(netinfo, "_JOBS", {})
     yield fake
+    for coro in fake.pending:                       # never run by the test: closed (no «never awaited» warning)
+        coro.close()
     client.app.state.fq.settings.ha_token = None
+
+
+def _bg(client, sup):
+    """Run the background restarts setup / undo scheduled (after their answer)."""
+    async def run(coro):
+        await coro
+    while sup.pending:
+        client.portal.call(run, sup.pending.pop(0))
 
 
 def _https(client, ph, url="https://ha.example.org/familyquest/"):
@@ -448,7 +462,11 @@ def test_nginx_status_inactive_and_active(client, sup):
     assert client.post("/api/parent/nginx-snippet", json={}, headers=ph).json()["written"]
     d = client.get("/api/parent/nginx-status", headers=ph).json()
     assert d["customize_active"] and d["file_exists"] and d["file_current"] and d["file_ours"]
-    assert d["test"] == "active" and d["ready"] and not d["needs_update"]
+    # NGINX passes the requests on – but without the trusted proxy Family Quest blocks everybody behind it: not ready
+    assert d["test"] == "active" and d["reachable"] and not d["ready"] and d["proxy_trusted"] is False
+    client.app.state.fq.db.set_setting("trusted_proxies", ["172.30.0.0/16"])          # a wider network covers it
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["proxy_trusted"] and d["ready"] and not d["needs_update"]
     # the App URL changes later: «Update HTTPS»
     _https(client, ph, "https://ha.example.org/fq2/")
     assert client.get("/api/parent/nginx-status", headers=ph).json()["needs_update"] is True
@@ -484,9 +502,17 @@ def test_nginx_setup_full_options_restart_probe_and_undo(client, sup):
     r = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
     assert r.status_code == 200, r.text
     d = r.json()
-    assert d["ok"] and d["result"] == "ok" and d["probe"]["state"] == "active"
-    assert set(d["steps"]) == {"file", "active", "default", "domain", "restart", "test"}
-    assert d["steps"]["file"]["changed"] and d["steps"]["active"]["changed"] and d["steps"]["restart"]["changed"]
+    # the answer comes before the restart (the parent area may itself come through NGINX): restarting
+    assert d["ok"] and d["result"] == "restarting" and d["restarting"] is True and "probe" not in d
+    assert set(d["steps"]) == {"file", "proxy", "active", "default", "domain", "restart"}
+    assert d["steps"]["file"]["changed"] and d["steps"]["active"]["changed"] and d["steps"]["restart"]["scheduled"]
+    assert [c[1] for c in sup.calls if c[0] == "POST"] == ["supervisor/addons/core_nginx_proxy/options"]
+    st = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert st["restarting"] is True and st["test"] == "none" and not st["ready"]
+    assert client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).status_code == 409   # one at a time
+    _bg(client, sup)
+    st = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert st["restarting"] is False and st["restart_error"] is None and st["test"] == "active" and st["ready"]
     posts = [c for c in sup.calls if c[0] == "POST"]
     assert [p[1] for p in posts] == ["supervisor/addons/core_nginx_proxy/options", "supervisor/addons/core_nginx_proxy/restart"]
     want = copy.deepcopy(NGINX_OPTIONS)
@@ -500,11 +526,16 @@ def test_nginx_setup_full_options_restart_probe_and_undo(client, sup):
     # again: nothing to change, the test finds it – no restart
     sup.calls.clear()
     d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
-    assert d["ok"] and not d["steps"]["restart"]["changed"] and not [c for c in sup.calls if c[0] == "POST"]
-    # undo: customize.active back to false, restart
+    assert d["ok"] and d["result"] == "ok" and not d["restarting"] and d["probe"]["state"] == "active"
+    assert not d["steps"]["restart"]["changed"] and not d["steps"]["proxy"]["changed"] and d["steps"]["test"]["ok"]
+    assert not [c for c in sup.calls if c[0] == "POST"] and not sup.pending
+    # undo: customize.active back to false, restart (after the answer as well)
     sup.calls.clear()
     u = client.post("/api/parent/nginx-undo", headers=ph)
-    assert u.status_code == 200 and u.json()["result"] == "undone"
+    assert u.status_code == 200 and u.json()["result"] == "undone" and u.json()["restarting"] is True
+    assert u.json()["via_nginx"] is False
+    assert not [c for c in sup.calls if c[1].endswith("/restart")]
+    _bg(client, sup)
     posts = [c for c in sup.calls if c[0] == "POST"]
     assert posts[0][2] == {"options": NGINX_OPTIONS} and posts[1][1] == "supervisor/addons/core_nginx_proxy/restart"
     assert sup.options == NGINX_OPTIONS
@@ -515,10 +546,12 @@ def test_nginx_setup_full_options_restart_probe_and_undo(client, sup):
 def test_nginx_setup_restarts_when_nothing_changed_but_not_active(client, sup):
     ph, _, _ = setup_family(client)
     _https(client, ph)
+    client.app.state.fq.db.set_setting("trusted_proxies", [SUGGESTED])
     sup.options["customize"]["active"] = True
     assert client.post("/api/parent/nginx-snippet", json={}, headers=ph).json()["written"]     # file there, never restarted
     d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
-    assert d["steps"]["restart"]["changed"] and d["ok"]
+    assert d["steps"]["restart"]["changed"] and d["ok"] and d["restarting"]
+    _bg(client, sup)
     assert [c[1] for c in sup.calls if c[0] == "POST"] == ["supervisor/addons/core_nginx_proxy/restart"]
     assert client.get("/api/parent/nginx-status", headers=ph).json()["undo"] is False   # active was not changed by us
 
@@ -528,7 +561,10 @@ def test_nginx_setup_stopped_app_is_started(client, sup):
     _https(client, ph)
     sup.state = "stopped"
     d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
-    assert d["ok"] and "supervisor/addons/core_nginx_proxy/start" in [c[1] for c in sup.calls]
+    assert d["ok"] and d["restarting"]
+    _bg(client, sup)
+    assert "supervisor/addons/core_nginx_proxy/start" in [c[1] for c in sup.calls]
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["running"]
 
 
 def test_nginx_setup_default_mismatch_is_a_warning(client, sup):
@@ -621,6 +657,7 @@ def test_nginx_setup_real_options_default_absent(client, sup):
     d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
     assert d["ok"], d
     assert d["steps"]["default"] == {"ok": True, "value": "nginx_proxy_default*.conf", "want": "nginx_proxy_default*.conf", "changed": True}
+    _bg(client, sup)
     posts = [c for c in sup.calls if c[0] == "POST"]
     want = copy.deepcopy(REAL_OPTIONS)
     want["customize"] = {"active": True, "servers": "nginx_proxy/*.conf", "default": "nginx_proxy_default*.conf"}
@@ -628,6 +665,7 @@ def test_nginx_setup_real_options_default_absent(client, sup):
     assert (client.app.state.fq.settings.share_dir / "nginx_proxy_default_familyquest.conf").is_file()
     sup.calls.clear()
     assert client.post("/api/parent/nginx-undo", headers=ph).json()["result"] == "undone"
+    _bg(client, sup)
     posts = [c for c in sup.calls if c[0] == "POST"]
     assert posts[0][2] == {"options": REAL_OPTIONS} and posts[1][1].endswith("/restart")
     assert sup.options == REAL_OPTIONS
@@ -644,3 +682,125 @@ def test_nginx_setup_other_default_is_kept(client, sup):
     assert netinfo._default_matches("nginx_proxy_default*.conf", "nginx_proxy_default_familyquest_beta.conf")
     assert netinfo._default_matches("a.conf /share/nginx_proxy_default_fam*.conf", "nginx_proxy_default_familyquest.conf")
     assert not netinfo._default_matches("", "nginx_proxy_default_familyquest.conf")
+
+
+# ---------------------------------------------------------------- the setup trusts the NGINX app (172.30.32.0/23)
+def test_nginx_setup_adds_trusted_proxy_and_undo_removes_it(client, sup):
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    st = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert st["proxy_trusted"] is False and st["proxy_net"] == SUGGESTED
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["steps"]["proxy"] == {"ok": True, "changed": True, "value": SUGGESTED}
+    assert fq.db.get_setting("trusted_proxies") == [SUGGESTED] and fq.db.get_setting("nginx_undo")["proxy"] is True
+    _bg(client, sup)
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["ready"]
+    # undo takes it out again – only that entry
+    fq.db.set_setting("trusted_proxies", ["10.0.0.2", SUGGESTED])
+    r = client.post("/api/parent/nginx-undo", headers=ph).json()
+    assert r["proxy_removed"] is True and fq.db.get_setting("trusted_proxies") == ["10.0.0.2"]
+    _bg(client, sup)
+
+
+def test_nginx_setup_keeps_existing_trusted_proxies(client, sup):
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    fq.db.set_setting("trusted_proxies", ["10.0.0.2"])
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["steps"]["proxy"]["changed"] and fq.db.get_setting("trusted_proxies") == ["10.0.0.2/32", SUGGESTED]
+    _bg(client, sup)
+    # already covered by the parents' own entry: nothing added – and undo leaves the parents' entry alone
+    client.post("/api/parent/nginx-undo", headers=ph)
+    _bg(client, sup)
+    fq.db.set_setting("trusted_proxies", [SUGGESTED, "10.0.0.2"])
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["steps"]["proxy"]["changed"] is False and "proxy" not in (fq.db.get_setting("nginx_undo") or {})
+    _bg(client, sup)
+    assert client.post("/api/parent/nginx-undo", headers=ph).json()["proxy_removed"] is False
+    assert fq.db.get_setting("trusted_proxies") == [SUGGESTED, "10.0.0.2"]
+    _bg(client, sup)
+
+
+def test_nginx_setup_proxy_lock_out_changes_nothing(client, sup):
+    """The trusted proxy goes through the checks of PUT /public-access: a parent coming through NGINX whose real
+    address is not allowed would lock themselves out – refused before anything changes."""
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    fq.db.set_setting("allowed_networks", ["172.30.32.0/23"])           # only the NGINX app's own address is allowed
+    nginx = _via(client, NGINX)
+    r = nginx.post("/api/parent/nginx-setup", json={"confirm": True}, headers={**ph, "X-Forwarded-For": "192.168.1.23"})
+    assert r.status_code == 400 and "lock you out" in r.json()["detail"]
+    assert fq.db.get_setting("trusted_proxies") in (None, []) and not [c for c in sup.calls if c[0] == "POST"]
+    assert not list(fq.settings.share_dir.iterdir()) and not sup.pending
+
+
+def test_nginx_setup_answers_before_the_restart(client, sup):
+    """The parent area may come through NGINX itself: the restart must not cut the setup request («Load failed»)."""
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["restarting"] and len(sup.pending) == 1
+    assert not [c for c in sup.calls if c[1].endswith(("/restart", "/start"))]
+    _bg(client, sup)
+    assert [c[1] for c in sup.calls if c[1].endswith(("/restart", "/start"))] == ["supervisor/addons/core_nginx_proxy/restart"]
+    # a failing restart is reported by the status, not lost
+    sup.calls.clear()
+    sup.options["customize"]["active"] = False
+    sup.role = "default"
+    r = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    assert r.status_code == 403                                     # the options POST already fails – nothing scheduled
+    sup.role = "manager"
+    netinfo._schedule_restart(client.app.state.fq, "started", "test", "setup")
+    sup.role = "default"
+    _bg(client, sup)
+    st = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert st["restarting"] is False and "manager role" in st["restart_error"]
+
+
+def test_nginx_undo_through_nginx_says_so(client, sup):
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    _bg(client, sup)
+    nginx = _via(client, NGINX)
+    r = nginx.post("/api/parent/nginx-undo", headers={**ph, "X-Forwarded-For": "192.168.1.23"}).json()
+    assert r["via_nginx"] is True and r["restarting"] is True
+    assert fq.db.get_setting("trusted_proxies") == []
+    _bg(client, sup)
+
+
+# ---------------------------------------------------------------- the blocked page explains the untrusted proxy
+def test_blocked_behind_untrusted_nginx_has_hint(client):
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    fq.db.set_setting("allowed_networks", ["192.168.0.0/16"])
+    nginx = _via(client, ("172.30.33.16", 40000))
+    xff = {"X-Forwarded-For": "192.168.10.82"}
+    r = nginx.get("/", headers=xff)
+    assert r.status_code == 403 and "172.30.33.16" in r.text
+    assert "trusted proxies" in r.text and "172.30.32.0/23" in r.text
+    j = nginx.get("/api/info", headers=xff)
+    assert j.status_code == 403 and "172.30.32.0/23" in j.json()["hint"]
+    # with the trusted proxy: the phone's address counts – allowed
+    fq.db.set_setting("trusted_proxies", [SUGGESTED])
+    assert nginx.get("/api/info", headers=xff).status_code == 200
+    assert nginx.get("/api/parent/my-address", headers={**ph, **xff}).json()["ip"] == "192.168.10.82"
+
+
+def test_blocked_without_proxy_signs_has_no_hint(client):
+    setup_family(client)
+    fq = client.app.state.fq
+    fq.db.set_setting("allowed_networks", ["192.168.0.0/16"])
+    # from the Home Assistant network but without X-Forwarded-For
+    r = _via(client, ("172.30.33.16", 40000)).get("/api/info")
+    assert r.status_code == 403 and "hint" not in r.json()
+    assert "trusted proxies" not in _via(client, ("172.30.33.16", 40000)).get("/").text
+    # from outside 172.30.32.0/23 with X-Forwarded-For
+    for peer in (("10.0.0.5", 1), ("6.6.6.6", 1)):
+        r = _via(client, peer).get("/api/info", headers={"X-Forwarded-For": "192.168.10.82"})
+        assert r.status_code == 403 and "hint" not in r.json()
+        assert "trusted proxies" not in _via(client, peer).get("/", headers={"X-Forwarded-For": "192.168.10.82"}).text
