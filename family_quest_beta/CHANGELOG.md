@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.2-beta.18
+
+- Fix: without own allowed networks the NGINX block only let in the network of Home Assistant itself - phones in another home network (VLAN) got 403; it now allows all private home networks (192.168/16, 10/8, 172.16/12, IPv6 fc00::/7), never the internet
+- Setup checklist and banner show who may come in; an outdated block is updated without a second question
+
 ## 1.2.2-beta.17
 
 - Fix: «Sign in with Home Assistant» behind the HTTPS proxy opened http on port 8123 (Safari: no secure connection) - it now opens the Home Assistant login at the same https address
