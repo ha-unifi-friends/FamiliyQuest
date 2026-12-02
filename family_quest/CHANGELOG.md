@@ -36,6 +36,15 @@
   restart cut the request. Setup, «Update HTTPS» and «Undo» now answer first and restart the NGINX app a second later
   in the background; the dialog shows «⏳ NGINX is restarting …» and waits (up to 60 seconds, no answer in between is
   expected) for the final checklist.
+- **Fix:** nginx «403 Forbidden» on a phone in the home Wi-Fi when Home Assistant sits in another subnet / VLAN (e.g.
+  phone 192.168.10.82, Home Assistant 192.168.35.x). Without *allowed networks* the NGINX block only let Home
+  Assistant's own subnet in; now it lets every private network in (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`
+  and `fc00::/7` for IPv6) – never the internet. Your own *allowed networks* still win, IPv4 and IPv6 (a `0.0.0.0/0`
+  or `::/0` in them is left out of the block). The checklist and the banner show a line «Who may come in» / «Home
+  network (allow)» with the networks, where they come from (allowed networks or private networks) and a link to the
+  network filter. When the block in `/share` no longer matches (App URL or allowed networks changed, or a block of an
+  older version), the banner offers «🔄 Update HTTPS»; Family Quest's own block is rewritten without the overwrite
+  question (a file of someone else still asks).
 
 ## 1.2.1.1
 

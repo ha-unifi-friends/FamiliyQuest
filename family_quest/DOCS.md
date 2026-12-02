@@ -530,10 +530,10 @@ Parent area › Settings › **📱 Link for tablets and phones**:
   «⚠️ HTTPS not set up yet – the QR code does not work yet» with the button **🔧 Set up HTTPS**. HTTPS only counts
   as active when `172.30.32.0/23` is a trusted proxy too – otherwise the banner says «⚠️ Family Quest does not trust
   the NGINX app yet – everyone is blocked». The dialog shows a checklist with the live state – *File in /share*,
-  *NGINX app installed and running*, *«Custom configuration» on*, *Domain matches*, *Trusted proxy (NGINX app)*,
-  *Test* – and says exactly what will change. Only after **Set up now** Family Quest:
-  1. writes its block to `/share/nginx_proxy_default_familyquest.conf` (an existing file with other content only after
-     a second question);
+  *Who may come in*, *NGINX app installed and running*, *«Custom configuration» on*, *Domain matches*, *Trusted proxy
+  (NGINX app)*, *Test* – and says exactly what will change. Only after **Set up now** Family Quest:
+  1. writes its block to `/share/nginx_proxy_default_familyquest.conf` (its own block from an earlier setup or version
+     is simply rewritten; a file with other content only after a second question);
   2. switches on `customize` › `active` in the NGINX app – and sets `customize` › `default` to
      `nginx_proxy_default*.conf` when it is empty or missing (the add-on's standard value: our block is a `location`,
      the `default` include sits inside the Home Assistant server block; `servers` is for whole server blocks and is
@@ -553,8 +553,20 @@ Parent area › Settings › **📱 Link for tablets and phones**:
      the Home Assistant network, `core-nginx-proxy:443` with your domain as name; otherwise open the link on a device
      at home).
 
-  When the App URL changes later, the banner offers **🔄 Update HTTPS**: it rewrites the block and restarts the NGINX
-  app. **↩ Undo** (in the banner) sets `customize` › `active` – and `default`, when Family Quest filled it in – back
+  **Who may come in:** the block lets in only the networks of its `allow` lines, everybody else gets nginx's own
+  «403 Forbidden». The checklist (*Who may come in*) and the banner (*Home network (allow)*) show them, where they
+  come from, and a link to the network filter (Settings › 🛡️ Access from the network):
+  - with *allowed networks* (Whole app) set: exactly those, IPv4 and IPv6 (`0.0.0.0/0` and `::/0` are never written);
+  - without: every private network – `192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12` and `fc00::/7` (IPv6 ULA,
+    `fd…` addresses). Never the internet.
+
+  Home networks with VLANs are common (e.g. UniFi: phones in 192.168.10.x, Home Assistant in 192.168.35.x) – older
+  versions only let Home Assistant's own subnet in, so phones in another VLAN got «403 Forbidden». If a phone still
+  gets it, its network is not in the list: add it under *allowed networks* (or empty them for all private networks),
+  then **🔄 Update HTTPS**.
+
+  When the App URL or the allowed networks change later (or the block in `/share` comes from an older version), the
+  banner offers **🔄 Update HTTPS**: it rewrites the block and restarts the NGINX app. **↩ Undo** (in the banner) sets `customize` › `active` – and `default`, when Family Quest filled it in – back
   to what they were before, takes `172.30.32.0/23` out of the trusted proxies when the setup added it, and restarts
   the NGINX app (also after the answer); the file in `/share` stays (without `customize` it is not read). If the
   parent area was open through the NGINX app, that address no longer leads to Family Quest afterwards – open it in
@@ -570,7 +582,7 @@ Parent area › Settings › **📱 Link for tablets and phones**:
   below still works.
 - **🔒 Over HTTPS (NGINX app)** – the manual way (fallback, e.g. without the manager role): the NGINX block, filled in with the path of the app URL and the app's host
   name in the Home Assistant network (internal port 8099), with `allow` for your home network (the *allowed networks*
-  of the app, else the network of Home Assistant) and `deny all`:
+  of the app, else every private network – see *Who may come in* above) and `deny all`:
   1. Save the app URL and add `172.30.32.0/23` to the trusted proxies.
   2. Put the block into `/share/nginx_proxy_default_familyquest.conf` (beta and dev: their own file, see below):
      **📋 Copy** it, or **💾 Write file to /share** (after a confirmation; if the file exists with other content, a
