@@ -221,7 +221,7 @@ def test_nginx_snippet_content(client, monkeypatch):
     t = d["text"]
     assert "location /fq/ {" in t and "location = /fq {" in t and "return 301 /fq/;" in t
     assert "proxy_pass http://a0d7b954-family-quest:8099/;" in t
-    assert "allow 192.168.1.0/24;" in t and "deny all;" in t
+    assert "allow 192.168.0.0/16;" in t and "deny all;" in t
     assert "X-Forwarded-Prefix /fq;" in t and "$proxy_add_x_forwarded_for" in t and "$http_upgrade" in t
     assert d["file"] == "nginx_proxy_default_familyquest.conf" and not d["exists"]
     # the allowed networks of the app win over the guessed home network
@@ -233,6 +233,40 @@ def test_nginx_snippet_content(client, monkeypatch):
     # no public address yet: /familyquest/
     client.put("/api/parent/public-access", json={"public_url": ""}, headers=ph)
     assert "location /familyquest/ {" in client.get("/api/parent/nginx-snippet", headers=ph).json()["text"]
+
+
+def test_nginx_snippet_without_allowed_networks_lets_the_whole_home_network_in(client, monkeypatch):
+    """No allowed networks: every private range and the IPv6 ULA – not only Home Assistant's own subnet (a phone in
+    another VLAN, e.g. 192.168.10.82 while Home Assistant is in 192.168.35.x, got «403 Forbidden»). Never the internet."""
+    fq = client.app.state.fq
+    fq.db.set_setting("allowed_networks", [])
+    d = netinfo.nginx_snippet(fq, {"hostname": "h", "networks": ["192.168.35.0/24"]})
+    assert d["networks"] == ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "fc00::/7"] and d["source"] == "private"
+    t = d["text"]
+    for n in d["networks"]:
+        assert f"    allow {n};\n" in t
+    assert "192.168.35.0/24" not in t and "0.0.0.0/0" not in t and "::/0" not in t and "allow all" not in t
+    assert t.index("allow fc00::/7;") < t.index("deny all;")
+
+
+def test_nginx_snippet_allowed_networks_exactly_ipv4_and_ipv6(client, monkeypatch):
+    fq = client.app.state.fq
+    fq.db.set_setting("allowed_networks", ["192.168.8.0/21", "2a02:1210:abcd::/48", "fd29:1::-fd29:1::ff", "10.9.9.9"])
+    try:
+        d = netinfo.nginx_snippet(fq, {"hostname": "h", "networks": ["192.168.35.0/24"]})
+    finally:
+        fq.db.set_setting("allowed_networks", [])
+    assert d["source"] == "allowed"
+    assert d["networks"] == ["192.168.8.0/21", "2a02:1210:abcd::/48", "fd29:1::/120", "10.9.9.9/32"]
+    allows = [ln.strip() for ln in d["text"].splitlines() if ln.strip().startswith("allow ")]
+    assert allows == [f"allow {n};" for n in d["networks"]]
+    # the whole internet is never let in – only it: the private networks instead
+    fq.db.set_setting("allowed_networks", ["0.0.0.0/0", "::/0"])
+    try:
+        d = netinfo.nginx_snippet(fq, {"hostname": "h"})
+    finally:
+        fq.db.set_setting("allowed_networks", [])
+    assert d["source"] == "private" and "0.0.0.0/0" not in d["text"] and "::/0" not in d["text"]
 
 
 def test_nginx_snippet_hostname_is_checked(client, monkeypatch):
@@ -467,6 +501,16 @@ def test_nginx_status_inactive_and_active(client, sup):
     client.app.state.fq.db.set_setting("trusted_proxies", ["172.30.0.0/16"])          # a wider network covers it
     d = client.get("/api/parent/nginx-status", headers=ph).json()
     assert d["proxy_trusted"] and d["ready"] and not d["needs_update"]
+    assert d["allow"] == netinfo.PRIVATE_NETS and d["allow_source"] == "private"
+    # the allowed networks change later: the file in /share is outdated – «Update HTTPS»
+    fq = client.app.state.fq
+    fq.db.set_setting("allowed_networks", ["192.168.0.0/16", "fd00::/8"])   # (the test client itself is outside now)
+    try:
+        d = client.portal.call(netinfo.nginx_status, fq, False)
+    finally:
+        fq.db.set_setting("allowed_networks", [])
+    assert d["needs_update"] is True and d["allow_source"] == "allowed" and d["allow"] == ["192.168.0.0/16", "fd00::/8"]
+    assert client.get("/api/parent/nginx-status", headers=ph).json()["needs_update"] is False
     # the App URL changes later: «Update HTTPS»
     _https(client, ph, "https://ha.example.org/fq2/")
     assert client.get("/api/parent/nginx-status", headers=ph).json()["needs_update"] is True
