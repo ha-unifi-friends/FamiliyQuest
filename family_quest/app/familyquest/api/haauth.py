@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
@@ -93,12 +93,25 @@ def _signed_in(fq, request: Request, key: str, user: dict) -> dict:
 
 
 # ---------------------------------------------------------------- parent settings
+def _app_address(fq, request: Request) -> str:
+    """The address of the app as this parent's browser sees it. Behind the NGINX app uvicorn knows nothing of the
+    https in front (no proxy headers: request.url.scheme is http) – so through a trusted proxy, or when the Host is the
+    one of the App URL, the App URL itself (https://ha.example.org/familyquest/ → browser_base https://ha.example.org)."""
+    host = request.headers.get("host") or "homeassistant.local"
+    pub = fq.db.get_setting("public_url") or ""
+    if pub:
+        ph = (urlsplit(pub).hostname or "").lower()
+        hh = (urlsplit("//" + host).hostname or "").lower()
+        if (not via_ingress(request) and loginlog.from_trusted_proxy(request)) or (ph and hh == ph):
+            return pub
+    return f"{request.url.scheme}://{host}/"
+
+
 @router.get("/api/parent/ha-app-login")
 async def settings(request: Request, me: dict = Parent) -> dict:
     fq = app_of(request)
-    host = request.headers.get("host") or "homeassistant.local"
     return {"on": bool(fq.db.get_setting("ha_app_login")), "url": fq.db.get_setting("ha_app_login_url") or "",
-            "auto": await haauth.browser_base(fq, f"{request.url.scheme}://{host}/") if not fq.db.get_setting("ha_app_login_url")
+            "auto": await haauth.browser_base(fq, _app_address(fq, request)) if not fq.db.get_setting("ha_app_login_url")
             else None,
             "suggestions": await haauth.suggestions(fq),
             "server_known": bool(await haauth.server_bases(fq)),     # False: the address must be entered first
@@ -111,8 +124,7 @@ async def test(body: TestIn, request: Request, me: dict = Parent) -> dict:
     own way there (parent-settings.js haAppLoginBox)."""
     fq = app_of(request)
     try:
-        url = haauth.clean_url(body.url) if body.url.strip() else \
-            await haauth.browser_base(fq, f"{request.url.scheme}://{request.headers.get('host') or 'homeassistant.local'}/")
+        url = haauth.clean_url(body.url) if body.url.strip() else await haauth.browser_base(fq, _app_address(fq, request))
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
     bases = list(dict.fromkeys([*await haauth.server_bases(fq), url]))

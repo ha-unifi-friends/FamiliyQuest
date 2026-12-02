@@ -12,7 +12,9 @@ from familyquest.db import DEFAULT_SETTINGS
 from test_api import setup_family
 
 NGINX = ("172.30.33.4", 40000)               # the NGINX app in the Home Assistant network
-SUGGESTED = "172.30.32.0/23"
+SUGGESTED = "172.30.32.0/23"                 # the whole Home Assistant network – only as an own entry of the parents
+ENTRY = netinfo.NGINX_PROXY                  # the entry «NGINX app»: only the NGINX app's own address
+REAL_HOME_ACCESS = netinfo.home_access
 
 
 @pytest.fixture(autouse=True)
@@ -20,6 +22,24 @@ def _fresh_block_log(monkeypatch):
     """netfilter logs a refused address at most once a minute – the refusals here must not hide those of other tests."""
     from familyquest import netfilter
     monkeypatch.setattr(netfilter, "_last_logged", {})
+
+
+@pytest.fixture(autouse=True)
+def _nginx_cache(monkeypatch):
+    """The cached address of the NGINX app starts empty in every test, and no real DNS lookup of core-nginx-proxy."""
+    monkeypatch.setattr(netinfo, "_NGINX_IPS", {"ips": [], "at": None, "busy": False, "loop": None})
+    dns: dict = {}
+
+    async def fake_dns(host):
+        dns.setdefault("asked", []).append(host)
+        return list(dns.get("answer", []))
+    monkeypatch.setattr(netinfo, "_DNS", fake_dns)
+    return dns
+
+
+def _nginx_at(*ips):
+    """The NGINX app's address(es) as if just looked up."""
+    netinfo._NGINX_IPS.update(ips=list(ips), at=netinfo._now())
 
 
 def _via(client, peer):
@@ -38,12 +58,14 @@ def test_forwarded_for_ignored_from_untrusted_client(client):
 
 def test_forwarded_for_from_trusted_proxy(client):
     ph, _, _ = setup_family(client)
-    client.app.state.fq.db.set_setting("trusted_proxies", [SUGGESTED])
+    client.app.state.fq.db.set_setting("trusted_proxies", [ENTRY])
+    _nginx_at("172.30.33.4")
     nginx = _via(client, NGINX)
     me = lambda **hd: nginx.get("/api/parent/my-address", headers={**ph, **hd}).json()["ip"]   # noqa: E731
     # right-most address that is not a trusted proxy: the left part could come from the client itself
     assert me(**{"X-Forwarded-For": "6.6.6.6, 192.168.1.23"}) == "192.168.1.23"
-    assert me(**{"X-Forwarded-For": "192.168.1.23, 172.30.33.9"}) == "192.168.1.23"
+    # another app of Home Assistant is not trusted behind NGINX: it is the client (finding: not skipped any more)
+    assert me(**{"X-Forwarded-For": "192.168.1.23, 172.30.33.9"}) == "172.30.33.9"
     assert me(**{"X-Real-IP": "192.168.1.24"}) == "192.168.1.24"             # fallback without X-Forwarded-For
     assert me(**{"X-Forwarded-For": "192.168.1.25", "X-Real-IP": "6.6.6.6"}) == "192.168.1.25"
     assert me(**{"X-Forwarded-For": "6.6.6.6, not-an-ip"}) == "172.30.33.4"   # garbage: never further left
@@ -69,7 +91,8 @@ def test_network_filter_blocks_spoofed_forwarded_for(client):
     # an outside client claiming a home address is still refused
     for c in (client, _via(client, ("6.6.6.6", 1))):
         assert c.get("/api/info", headers={"X-Forwarded-For": "192.168.1.23"}).status_code == 403
-    fq.db.set_setting("trusted_proxies", [SUGGESTED])
+    fq.db.set_setting("trusted_proxies", [ENTRY])
+    _nginx_at("172.30.33.4")
     nginx = _via(client, NGINX)
     assert nginx.get("/api/info", headers={"X-Forwarded-For": "192.168.1.23"}).status_code == 200
     assert nginx.get("/api/info", headers={"X-Forwarded-For": "192.168.1.23, 6.6.6.6"}).status_code == 403   # NGINX saw 6.6.6.6
@@ -77,7 +100,8 @@ def test_network_filter_blocks_spoofed_forwarded_for(client):
 
 def test_ha_user_headers_only_through_ingress(client):
     from familyquest.api.auth import ha_user, via_ingress
-    client.app.state.fq.db.set_setting("trusted_proxies", [SUGGESTED])
+    client.app.state.fq.db.set_setting("trusted_proxies", [ENTRY])
+    _nginx_at("172.30.33.4")
     HA = {"X-Remote-User-Id": "abc", "X-Remote-User-Name": "papa"}
     nginx = _via(client, NGINX)
     assert nginx.post("/api/parent/ha-login", headers=HA).json()["ha_user"] is None
@@ -133,7 +157,9 @@ def test_trusted_proxies_validation_and_lock_out(client):
     put = lambda v, c=client: c.put("/api/parent/public-access", json={"trusted_proxies": v}, headers=ph)   # noqa: E731
     assert put(["nonsense"]).status_code == 400
     assert put(["0.0.0.0/0"]).status_code == 400 and put(["::/0"]).status_code == 400
-    assert put("172.30.32.0/23, 10.0.0.1").json()["trusted_proxies"] == [SUGGESTED, "10.0.0.1/32"]
+    assert put("172.30.32.0/23, 10.0.0.1").json()["trusted_proxies"] == [SUGGESTED, "10.0.0.1/32"]   # own entries still work
+    assert put("10.0.0.1, Core-Nginx-Proxy").json()["trusted_proxies"] == ["10.0.0.1/32", ENTRY]       # the entry «NGINX app»
+    assert put(["core-nginx-proxyx"]).status_code == 400 and put(["nginx"]).status_code == 400
     # through NGINX: trusting it would make this parent 6.6.6.6 – outside the parent networks → refused
     fq = client.app.state.fq
     fq.db.set_setting("trusted_proxies", [])
@@ -149,7 +175,8 @@ def test_detected_address_only_from_trusted_proxy(client):
     hd = {**ph, "X-Forwarded-Proto": "https", "X-Forwarded-Host": "ha.example.org", "X-Forwarded-Prefix": "/familyquest"}
     nginx = _via(client, NGINX)
     assert nginx.get("/api/parent/direct-access", headers=hd).json()["detected"] is None
-    client.app.state.fq.db.set_setting("trusted_proxies", [SUGGESTED])
+    client.app.state.fq.db.set_setting("trusted_proxies", [ENTRY])
+    _nginx_at("172.30.33.4")
     d = nginx.get("/api/parent/direct-access", headers=hd).json()
     assert d["detected"] == "https://ha.example.org/familyquest/" and d["via_proxy"] and d["public_url"] == ""   # only a suggestion
     assert client.get("/api/parent/direct-access", headers=hd).json()["detected"] is None
@@ -162,8 +189,10 @@ def test_guest_invitation_carries_the_base(client):
     from familyquest.api.community import _with_wifi
     fq = client.app.state.fq
     fq.db.set_setting("public_url", "https://ha.example.org/familyquest/")
-    out = _with_wifi(fq, {"invite": {}, "access": {"ips": ["192.168.1.2"], "port": 8099, "hostname": "x", "networks": []}})
-    assert out["access"]["base"] == "https://ha.example.org/familyquest/" and "hostname" not in out["access"]
+    out = _with_wifi(fq, {"invite": {}, "access": {"ips": ["192.168.1.2"], "port": 8099, "hostname": "x", "networks": [],
+                                                   "ipv6_networks": ["2a02:1210:1:2::/64"]}})
+    assert out["access"]["base"] == "https://ha.example.org/familyquest/"
+    assert not {"hostname", "networks", "ipv6_networks"} & set(out["access"])
 
 
 # ---------------------------------------------------------------- sub-path
@@ -247,6 +276,8 @@ def test_nginx_snippet_without_allowed_networks_lets_the_whole_home_network_in(c
         assert f"    allow {n};\n" in t
     assert "192.168.35.0/24" not in t and "0.0.0.0/0" not in t and "::/0" not in t and "allow all" not in t
     assert t.index("allow fc00::/7;") < t.index("deny all;")
+    # the Home Assistant network is denied before every allow line (172.16.0.0/12 covers it)
+    assert t.index("deny 172.30.32.0/23;") < t.index("allow ") and "deny fd0c:ac1e:2100::/48;" in t
 
 
 def test_nginx_snippet_allowed_networks_exactly_ipv4_and_ipv6(client, monkeypatch):
@@ -389,8 +420,9 @@ class FakeSupervisor:
     <App URL>api/info answering as NGINX would (`site`: before / after the block is active)."""
 
     def __init__(self, installed=True, state="started", options=None, role="manager", site_before=None, site_after=None,
-                 internal=None):
-        self.installed, self.state, self.role = installed, state, role
+                 internal=None, ip="172.30.33.4"):
+        self.installed, self.state, self.role, self.ip = installed, state, role, ip
+        self.network = {"interfaces": []}
         self.options = copy.deepcopy(options or NGINX_OPTIONS)
         self.calls: list[tuple[str, str, object]] = []
         self.site_before = site_before or (404, "text/html", "<html>Home Assistant</html>")
@@ -411,7 +443,10 @@ class FakeSupervisor:
                 if not self.installed:
                     return httpx.Response(400, json={"result": "error", "message": "Addon is not installed"})
                 return httpx.Response(200, json={"result": "ok", "data": {
-                    "version": "3.11.0", "state": self.state, "options": copy.deepcopy(self.options)}})
+                    "version": "3.11.0", "state": self.state, "options": copy.deepcopy(self.options),
+                    "ip_address": self.ip if self.state == "started" else "0.0.0.0"}})
+            if req.url.path == "/network/info":
+                return httpx.Response(200, json={"result": "ok", "data": copy.deepcopy(self.network)})
             if req.method == "POST" and self.role != "manager":
                 return httpx.Response(403, json={"result": "error", "message": "Forbidden"})
             if req.url.path == "/addons/core_nginx_proxy/options":
@@ -582,7 +617,8 @@ def test_nginx_setup_full_options_restart_probe_and_undo(client, sup):
     _bg(client, sup)
     posts = [c for c in sup.calls if c[0] == "POST"]
     assert posts[0][2] == {"options": NGINX_OPTIONS} and posts[1][1] == "supervisor/addons/core_nginx_proxy/restart"
-    assert sup.options == NGINX_OPTIONS
+    assert sup.options == NGINX_OPTIONS and u.json()["file_removed"] is True
+    assert not (client.app.state.fq.settings.share_dir / "nginx_proxy_default_familyquest.conf").exists()
     assert client.get("/api/parent/nginx-status", headers=ph).json()["undo"] is False
     assert client.post("/api/parent/nginx-undo", headers=ph).status_code == 400          # nothing to undo any more
 
@@ -633,17 +669,18 @@ def test_nginx_setup_existing_file_needs_overwrite(client, sup):
 
 
 def _allows(text: str, ip: str) -> bool:
-    """Would NGINX let `ip` in: its allow lines before «deny all», read with ipaddress."""
+    """Would NGINX let `ip` in: its allow / deny lines in order (the first match wins), read with ipaddress."""
     import ipaddress
     addr = ipaddress.ip_address(ip)
     for ln in text.splitlines():
         ln = ln.strip()
         if ln == "deny all;":
             return False
-        if ln.startswith("allow "):
-            net = ipaddress.ip_network(ln[6:].rstrip(";"), strict=False)
-            if net.version == addr.version and addr in net:
-                return True
+        for word, res in (("allow ", True), ("deny ", False)):
+            if ln.startswith(word):
+                net = ipaddress.ip_network(ln[len(word):].rstrip(";"), strict=False)
+                if net.version == addr.version and addr in net:
+                    return res
     return False
 
 
@@ -672,7 +709,8 @@ def test_fresh_dev_install_lets_a_phone_in_another_vlan_in(client, sup, monkeypa
     assert "location /familyquest-dev/ {" in text
     for ip in ("192.168.10.82", "192.168.35.35", "10.0.0.5", "172.20.1.2", "fd29:1234::82"):
         assert _allows(text, ip), ip
-    for ip in ("8.8.8.8", "2a00:1450::1", "100.64.0.1"):
+    # never the internet – nor the Home Assistant network (a tunnel app forwarding to NGINX comes from there)
+    for ip in ("8.8.8.8", "2a00:1450::1", "100.64.0.1", "172.30.33.5", "172.30.32.1", "fd0c:ac1e:2100::5"):
         assert not _allows(text, ip), ip
     d = client.get("/api/parent/nginx-status", headers=ph).json()
     assert d["file_current"] and not d["needs_update"] and d["allow_source"] == "private"
@@ -727,6 +765,9 @@ def test_nginx_endpoints_parents_only(client, sup):
     (200, "application/json", '{"version": "dev", "setup_needed": false}', "ok"),
     (200, "application/json", '{"version": "0.1", "setup_needed": false}', "not_active"),      # another Family Quest
     (403, "text/html", "<html>403 Forbidden</html>", "active"),
+    (403, "application/json", '{"detail": "Direct access is switched off – open Family Quest from Home Assistant"}', "refused_by_app"),
+    (403, "application/json", '{"detail": "Not allowed from this network", "hint": "x"}', "refused_by_app"),
+    (403, "application/json", '{"message": "x"}', "active"),
     (404, "text/html", "<html>404</html>", "not_active"),
     (200, "text/html", "<html>Home Assistant</html>", "not_active"),
     (200, "application/json", '{"message": "x"}', "not_active"),
@@ -798,20 +839,22 @@ def test_nginx_setup_other_default_is_kept(client, sup):
     assert not netinfo._default_matches("", "nginx_proxy_default_familyquest.conf")
 
 
-# ---------------------------------------------------------------- the setup trusts the NGINX app (172.30.32.0/23)
+# ---------------------------------------------------------------- the setup trusts the NGINX app (only its address)
 def test_nginx_setup_adds_trusted_proxy_and_undo_removes_it(client, sup):
     ph, _, _ = setup_family(client)
     fq = client.app.state.fq
     _https(client, ph)
     st = client.get("/api/parent/nginx-status", headers=ph).json()
-    assert st["proxy_trusted"] is False and st["proxy_net"] == SUGGESTED
+    assert st["proxy_trusted"] is False and st["proxy_entry"] == ENTRY and st["proxy_ips"] == ["172.30.33.4"]
+    assert st["proxy_label"] == "NGINX app (172.30.33.4)" and st["proxy_nginx"] is False
     d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
-    assert d["steps"]["proxy"] == {"ok": True, "changed": True, "value": SUGGESTED}
-    assert fq.db.get_setting("trusted_proxies") == [SUGGESTED] and fq.db.get_setting("nginx_undo")["proxy"] is True
+    assert d["steps"]["proxy"] == {"ok": True, "changed": True, "value": ENTRY, "label": "NGINX app (172.30.33.4)"}
+    assert fq.db.get_setting("trusted_proxies") == [ENTRY] and fq.db.get_setting("nginx_undo")["proxy"] is True
     _bg(client, sup)
-    assert client.get("/api/parent/nginx-status", headers=ph).json()["ready"]
+    st = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert st["ready"] and st["proxy_nginx"]
     # undo takes it out again – only that entry
-    fq.db.set_setting("trusted_proxies", ["10.0.0.2", SUGGESTED])
+    fq.db.set_setting("trusted_proxies", ["10.0.0.2", ENTRY])
     r = client.post("/api/parent/nginx-undo", headers=ph).json()
     assert r["proxy_removed"] is True and fq.db.get_setting("trusted_proxies") == ["10.0.0.2"]
     _bg(client, sup)
@@ -823,7 +866,7 @@ def test_nginx_setup_keeps_existing_trusted_proxies(client, sup):
     _https(client, ph)
     fq.db.set_setting("trusted_proxies", ["10.0.0.2"])
     d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
-    assert d["steps"]["proxy"]["changed"] and fq.db.get_setting("trusted_proxies") == ["10.0.0.2/32", SUGGESTED]
+    assert d["steps"]["proxy"]["changed"] and fq.db.get_setting("trusted_proxies") == ["10.0.0.2/32", ENTRY]
     _bg(client, sup)
     # already covered by the parents' own entry: nothing added – and undo leaves the parents' entry alone
     client.post("/api/parent/nginx-undo", headers=ph)
@@ -896,11 +939,12 @@ def test_blocked_behind_untrusted_nginx_has_hint(client):
     xff = {"X-Forwarded-For": "192.168.10.82"}
     r = nginx.get("/", headers=xff)
     assert r.status_code == 403 and "172.30.33.16" in r.text
-    assert "trusted proxies" in r.text and "172.30.32.0/23" in r.text
+    assert "trusted proxies" in r.text and "+ NGINX app" in r.text and "172.30.32.0/23" not in r.text
     j = nginx.get("/api/info", headers=xff)
-    assert j.status_code == 403 and "172.30.32.0/23" in j.json()["hint"]
+    assert j.status_code == 403 and "NGINX app" in j.json()["hint"]
     # with the trusted proxy: the phone's address counts – allowed
-    fq.db.set_setting("trusted_proxies", [SUGGESTED])
+    fq.db.set_setting("trusted_proxies", [ENTRY])
+    _nginx_at("172.30.33.16")
     assert nginx.get("/api/info", headers=xff).status_code == 200
     assert nginx.get("/api/parent/my-address", headers={**ph, **xff}).json()["ip"] == "192.168.10.82"
 
@@ -918,3 +962,333 @@ def test_blocked_without_proxy_signs_has_no_hint(client):
         r = _via(client, peer).get("/api/info", headers={"X-Forwarded-For": "192.168.10.82"})
         assert r.status_code == 403 and "hint" not in r.json()
         assert "trusted proxies" not in _via(client, peer).get("/", headers={"X-Forwarded-For": "192.168.10.82"}).text
+
+
+# ---------------------------------------------------------------- review 1.2.2: only the NGINX app is trusted
+def test_setup_trusts_only_the_nginx_app_not_home_assistant_core(client, sup):
+    """The setup stores the entry «NGINX app», not 172.30.32.0/23: Home Assistant Core / host-network apps
+    (172.30.32.1) and every other app container cannot claim an address in X-Forwarded-For."""
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    _bg(client, sup)
+    assert fq.db.get_setting("trusted_proxies") == [ENTRY]
+    fq.db.set_setting("allowed_networks", ["192.168.1.0/24"])
+    xff = {"X-Forwarded-For": "192.168.1.23"}
+    assert _via(client, NGINX).get("/api/info", headers=xff).status_code == 200
+    for peer in ("172.30.32.1", "172.30.33.9", "172.30.32.200"):           # HA Core, another app – not trusted
+        assert _via(client, (peer, 1)).get("/api/info", headers=xff).status_code == 403, peer
+    assert _via(client, ("172.30.32.1", 1)).get("/api/parent/my-address", headers={**ph, **xff}).status_code == 403
+
+
+def test_nginx_address_resolved_at_runtime_and_cached(client, sup, monkeypatch, _nginx_cache):
+    """Supervisor first (its ip_address), DNS of core-nginx-proxy when that has none; kept 60 s, then asked again – a
+    new address after a restart replaces the old one. Never Home Assistant Core or the Supervisor."""
+    fq = client.app.state.fq
+    run = lambda co: client.portal.call(lambda: co)      # noqa: E731
+    clock = [1000.0]
+    monkeypatch.setattr(netinfo, "_MONO", lambda: clock[0])
+    assert run(netinfo.refresh_nginx_ips(fq.settings)) == ["172.30.33.4"]
+    sup.ip = "172.30.33.7"                                                    # the NGINX app was restarted
+    clock[0] += 30
+    assert run(netinfo.refresh_nginx_ips(fq.settings)) == ["172.30.33.4"]  # cached
+    clock[0] += 31
+    assert run(netinfo.refresh_nginx_ips(fq.settings)) == ["172.30.33.7"]  # re-resolved
+    assert netinfo.expand_proxies(fq.settings, [ENTRY, "10.0.0.2/32"]) == ["172.30.33.7/32", "10.0.0.2/32"]
+    # the Supervisor names no usable address: DNS
+    sup.ip = "172.30.32.1"
+    _nginx_cache["answer"] = ["172.30.32.2", "172.30.33.8"]
+    assert run(netinfo.refresh_nginx_ips(fq.settings, force=True)) == ["172.30.33.8"]
+    assert _nginx_cache["asked"] == ["core-nginx-proxy"]
+    # nothing found at all: the last address stays (rather than blocking everybody behind NGINX)
+    _nginx_cache["answer"] = []
+    assert run(netinfo.refresh_nginx_ips(fq.settings, force=True)) == ["172.30.33.8"]
+    for bad in ("172.30.32.1", "172.30.32.2", "0.0.0.0", "8.8.8.8", "192.168.1.5", "x", None):
+        assert netinfo._usable_nginx_ip(bad) is None, bad
+
+
+def test_stale_address_is_refreshed_in_the_background(client, sup, monkeypatch):
+    """Requests never wait for the lookup: a stale cache is refreshed in the background, the next request sees it."""
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    fq.db.set_setting("trusted_proxies", [ENTRY])
+    fq.db.set_setting("allowed_networks", ["192.168.1.0/24"])
+    clock = [5000.0]
+    monkeypatch.setattr(netinfo, "_MONO", lambda: clock[0])
+    _nginx_at("172.30.33.9")                                  # an old address
+    sup.ip = "172.30.33.4"
+    clock[0] += 61
+    xff = {"X-Forwarded-For": "192.168.1.23"}
+    nginx = _via(client, NGINX)
+    nginx.get("/api/info", headers=xff)                       # stale: refreshed in the background
+
+    async def settle():
+        import asyncio
+        for _ in range(50):
+            if not netinfo._NGINX_IPS["busy"]:
+                return
+            await asyncio.sleep(0.01)
+    client.portal.call(settle)
+    assert netinfo.nginx_proxy_ips() == ["172.30.33.4"]
+    assert nginx.get("/api/info", headers=xff).status_code == 200
+    assert _via(client, ("172.30.33.9", 1)).get("/api/info", headers=xff).status_code == 403
+
+
+def test_old_whole_network_entry_of_the_setup_is_migrated(client, sup):
+    """1.2.2 betas: the setup added 172.30.32.0/23 (recorded in nginx_undo) – the next status replaces it by the entry
+    «NGINX app». An entry the parents typed themselves stays."""
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    fq.db.set_setting("trusted_proxies", ["10.0.0.2/32", SUGGESTED])
+    fq.db.set_setting("nginx_undo", {"proxy": True, "active": False})
+    st = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert fq.db.get_setting("trusted_proxies") == ["10.0.0.2/32", ENTRY]
+    assert st["proxy_nginx"] and st["proxy_label"] == "NGINX app (172.30.33.4)" and st["proxy_trusted"]
+    d = client.get("/api/parent/direct-access", headers=ph).json()
+    assert d["trusted_proxies"] == ["10.0.0.2/32", ENTRY] and d["nginx_proxy"]["label"] == "NGINX app (172.30.33.4)"
+    # the parents' own 172.30.32.0/23 (no record of the setup): untouched, still trusted
+    fq.db.set_setting("nginx_undo", None)
+    fq.db.set_setting("trusted_proxies", [SUGGESTED])
+    st = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert fq.db.get_setting("trusted_proxies") == [SUGGESTED] and st["proxy_trusted"] and not st["proxy_nginx"]
+    # the setup migrates as well – and adds nothing
+    fq.db.set_setting("trusted_proxies", [SUGGESTED])
+    fq.db.set_setting("nginx_undo", {"proxy": True})
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert d["steps"]["proxy"]["changed"] is False and fq.db.get_setting("trusted_proxies") == [ENTRY]
+    _bg(client, sup)
+
+
+def test_forwarded_ip_skips_home_assistant_addresses_only_through_ingress():
+    """Behind the NGINX app an address of the Home Assistant network in X-Forwarded-For is an app that is not trusted:
+    the client – never the address further left it may have made up."""
+    xff = {"x-forwarded-for": "192.168.1.10, 172.30.33.5"}
+    assert loginlog.forwarded_ip("172.30.33.4", xff, ["172.30.33.4/32"]) == "172.30.33.5"
+    assert loginlog.forwarded_ip("172.30.33.4", xff, ["172.30.33.4/32", "172.30.33.5"]) == "192.168.1.10"   # trusted too
+    assert loginlog.forwarded_ip("172.30.32.2", xff, []) == "192.168.1.10"          # ingress: Home Assistant's own proxies
+
+
+def test_trusted_entry_through_the_app(client, sup):
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _nginx_at("172.30.33.4")
+    fq.db.set_setting("trusted_proxies", [ENTRY])
+    nginx = _via(client, NGINX)
+    assert nginx.get("/api/parent/my-address", headers={**ph, "X-Forwarded-For": "192.168.1.10, 172.30.33.5"}).json()["ip"] == "172.30.33.5"
+
+
+# ---------------------------------------------------------------- review 1.2.2: the Home Assistant network is denied
+def test_hassio_network_denied_before_own_allowed_networks(client):
+    fq = client.app.state.fq
+    fq.db.set_setting("allowed_networks", ["172.16.0.0/12", "192.168.1.0/24"])
+    try:
+        t = netinfo.nginx_snippet(fq, {"hostname": "h"})["text"]
+    finally:
+        fq.db.set_setting("allowed_networks", [])
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip().startswith(("allow ", "deny "))]
+    assert lines[:2] == ["deny 172.30.32.0/23;", "deny fd0c:ac1e:2100::/48;"] and lines[-1] == "deny all;"
+    assert not _allows(t, "172.30.33.5") and _allows(t, "172.20.1.1") and _allows(t, "192.168.1.5")
+
+
+# ---------------------------------------------------------------- review 1.2.2: guests and IPv6 in the allow list
+def test_guest_networks_are_let_in_by_nginx(client):
+    fq = client.app.state.fq
+    try:
+        fq.db.set_setting("allowed_networks", ["192.168.1.0/24"])
+        fq.db.set_setting("guest_networks", ["192.168.50.0/24"])
+        d = netinfo.nginx_snippet(fq, {"hostname": "h"})
+        assert d["networks"] == ["192.168.1.0/24", "192.168.50.0/24"] and d["source"] == "allowed"
+        assert _allows(d["text"], "192.168.50.7") and not _allows(d["text"], "192.168.2.7")
+        # no allowed networks: the private ranges already cover a private guest network – a global one comes too
+        fq.db.set_setting("allowed_networks", [])
+        fq.db.set_setting("guest_networks", ["192.168.50.0/24", "2a02:1210:9::/64"])
+        d = netinfo.nginx_snippet(fq, {"hostname": "h"})
+        assert d["networks"] == netinfo.PRIVATE_NETS + ["2a02:1210:9::/64"] and d["source"] == "private"
+    finally:
+        fq.db.set_setting("allowed_networks", [])
+        fq.db.set_setting("guest_networks", [])
+
+
+def test_ipv6_prefixes_of_home_assistant_are_allowed(client, sup):
+    """A phone with a global IPv6 address (2a02:…) got 403: the IPv6 prefixes of Home Assistant's networks are let in
+    (never link-local, ULA is in fc00::/7 already); own allowed networks stay exact."""
+    fq = client.app.state.fq
+    sup.network = {"interfaces": [
+        {"primary": True, "ipv4": {"address": ["192.168.35.35/24"]},
+         "ipv6": {"address": ["fe80::1c2:3ff:fe4:5/64", "2a02:1210:abcd:100:1c2:3ff:fe4:5/64", "fd29:1::5/64"]}},
+        {"primary": False, "ipv4": {"address": []}, "ipv6": {"address": ["2a02:1210:abcd:200::17/128", "bad", "::1/128"]}}]}
+    acc = client.portal.call(REAL_HOME_ACCESS, fq.settings)
+    assert acc["networks"] == ["192.168.35.0/24"] and acc["ips"] == ["192.168.35.35"]
+    assert acc["ipv6_networks"] == ["2a02:1210:abcd:100::/64", "2a02:1210:abcd:200::/64"]
+    d = netinfo.nginx_snippet(fq, acc)
+    assert d["networks"] == netinfo.PRIVATE_NETS + acc["ipv6_networks"]
+    assert _allows(d["text"], "2a02:1210:abcd:100:aaaa::9") and not _allows(d["text"], "fe80::9")
+    assert not _allows(d["text"], "2a00:1450::1")
+    fq.db.set_setting("allowed_networks", ["192.168.35.0/24"])
+    try:
+        assert netinfo.nginx_snippet(fq, acc)["networks"] == ["192.168.35.0/24"]
+    finally:
+        fq.db.set_setting("allowed_networks", [])
+
+
+# ---------------------------------------------------------------- review 1.2.2: the Supervisor allow-list
+def test_supervisor_calls_only_allowed_paths(client, sup):
+    """hassio_role: manager, limited in code: status, setup and undo only use SUPERVISOR_PATHS – never another app."""
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    client.get("/api/parent/nginx-status", headers=ph)
+    client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    _bg(client, sup)
+    client.get("/api/parent/nginx-status", headers=ph)
+    client.post("/api/parent/nginx-undo", headers=ph)
+    _bg(client, sup)
+    used = {(m, "/" + u.split("/", 1)[1]) for m, u, _ in sup.calls if u.startswith("supervisor/")}
+    assert used and used <= netinfo.SUPERVISOR_PATHS, used - netinfo.SUPERVISOR_PATHS
+    assert {("POST", "/addons/core_nginx_proxy/options"), ("POST", "/addons/core_nginx_proxy/restart")} <= used
+
+
+@pytest.mark.parametrize("method,path", [("GET", "/addons/core_mosquitto/info"), ("POST", "/addons/core_mosquitto/options"),
+                                         ("POST", "/addons/core_nginx_proxy/stop"), ("POST", "/addons/core_nginx_proxy/uninstall"),
+                                         ("GET", "/addons"), ("POST", "/host/reboot"), ("GET", "/addons/self/options/config"),
+                                         ("get", "/addons/core_nginx_proxy/info/../../core_mosquitto/info")])
+def test_supervisor_helper_refuses_other_paths(client, sup, method, path):
+    fq = client.app.state.fq
+
+    async def call():
+        async with netinfo._supervisor(fq.settings) as c:
+            return await netinfo._sup(c, method, path)
+    with pytest.raises(netinfo.SupervisorPathRefused):
+        client.portal.call(call)
+
+    async def raw():                                          # even a direct call on the client is stopped by its hook
+        async with netinfo._supervisor(fq.settings) as c:
+            return await c.request(method, path)
+    with pytest.raises(netinfo.SupervisorPathRefused):
+        client.portal.call(raw)
+    assert not [c for c in sup.calls if c[1].startswith("supervisor/") and "mosquitto" in c[1] or c[0] == "POST"]
+
+    async def query():
+        async with netinfo._supervisor(fq.settings) as c:
+            return await c.get("/addons/core_nginx_proxy/info?x=1")
+    with pytest.raises(netinfo.SupervisorPathRefused):
+        client.portal.call(query)
+
+
+# ---------------------------------------------------------------- review 1.2.2: Family Quest's own 403, direct access
+def test_probe_tells_family_quests_own_refusal_apart(client, sup):
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    sup.options["customize"]["active"] = True
+    sup.restarted = True
+    fq.db.set_setting("trusted_proxies", [ENTRY])
+    sup.site_after = (403, "application/json", '{"detail": "Not allowed from this network", "hint": "x"}')
+    d = client.get("/api/parent/nginx-status", headers=ph).json()
+    assert d["test"] == "refused_by_app" and d["probe"]["detail"] == "Not allowed from this network"
+    assert not d["reachable"] and not d["ready"]
+
+
+def test_setup_needs_direct_access(client, sup, monkeypatch):
+    """Without direct access Family Quest refuses the NGINX app (403) – the status warns, the setup refuses."""
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    s = client.app.state.fq.settings
+    monkeypatch.setattr(s, "ha_enabled", True)
+    monkeypatch.setattr(s, "direct_access", False)
+    ingress = _via(client, ("172.30.32.2", 1))               # without direct access only ingress comes in
+    st = ingress.get("/api/parent/nginx-status", headers=ph).json()
+    assert st["direct_off"] is True and "Direct access must be on" in st["direct_message"] and not st["ready"]
+    r = ingress.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    assert r.status_code == 400 and "Direct access must be on" in r.json()["detail"]
+    assert not [c for c in sup.calls if c[0] == "POST"] and not list(s.share_dir.iterdir())
+    monkeypatch.setattr(s, "direct_access", True)
+    assert ingress.get("/api/parent/nginx-status", headers=ph).json()["direct_off"] is False
+
+
+# ---------------------------------------------------------------- review 1.2.2: undo
+def test_undo_never_starts_a_stopped_nginx_app(client, sup):
+    ph, _, _ = setup_family(client)
+    _https(client, ph)
+    client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    _bg(client, sup)
+    sup.state = "stopped"
+    sup.calls.clear()
+    r = client.post("/api/parent/nginx-undo", headers=ph).json()
+    assert r["result"] == "undone" and r["restarting"] is False and not sup.pending
+    assert [c[1] for c in sup.calls if c[0] == "POST"] == ["supervisor/addons/core_nginx_proxy/options"]
+    assert sup.options == NGINX_OPTIONS and sup.state == "stopped"
+
+
+def test_undo_without_changes_does_not_restart(client, sup):
+    """Nothing to change in the NGINX app (the parents switched customize off by hand) and no file of ours: no restart."""
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    _bg(client, sup)
+    sup.options["customize"]["active"] = False
+    (fq.settings.share_dir / "nginx_proxy_default_familyquest.conf").unlink()
+    sup.calls.clear()
+    r = client.post("/api/parent/nginx-undo", headers=ph).json()
+    assert r["restarting"] is False and r["proxy_removed"] and not sup.pending
+    assert not [c for c in sup.calls if c[0] == "POST"]
+
+
+def test_undo_removes_our_block_when_customize_was_on_before(client, sup):
+    """customize was already on before the setup: undo leaves it on – but takes our block out of /share and restarts,
+    otherwise NGINX would keep passing the path on."""
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    sup.options["customize"]["active"] = True
+    d = client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph).json()
+    assert not d["steps"]["active"]["changed"] and d["steps"]["file"]["changed"]
+    _bg(client, sup)
+    f = fq.settings.share_dir / "nginx_proxy_default_familyquest.conf"
+    assert f.is_file() and fq.db.get_setting("nginx_undo") == {"file": True, "proxy": True}
+    sup.calls.clear()
+    r = client.post("/api/parent/nginx-undo", headers=ph).json()
+    assert r["file_removed"] and r["restarting"] and r["proxy_removed"] and not f.exists()
+    _bg(client, sup)
+    assert [c[1] for c in sup.calls if c[0] == "POST"] == ["supervisor/addons/core_nginx_proxy/restart"]
+    assert sup.options["customize"]["active"] is True and fq.db.get_setting("trusted_proxies") == []
+    # a file of someone else is never removed
+    f.write_text("# my own block\n")
+    fq.db.set_setting("nginx_undo", {"proxy": True})
+    r = client.post("/api/parent/nginx-undo", headers=ph).json()
+    assert r["file_removed"] is False and f.read_text() == "# my own block\n" and r["restarting"] is False
+
+
+def test_undo_keeps_the_trusted_proxy_while_our_block_stays_active(client, sup, monkeypatch):
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _https(client, ph)
+    sup.options["customize"]["active"] = True
+    client.post("/api/parent/nginx-setup", json={"confirm": True}, headers=ph)
+    _bg(client, sup)
+    monkeypatch.setattr(netinfo, "_remove_our_file", lambda fq: False)        # e.g. /share read-only
+    r = client.post("/api/parent/nginx-undo", headers=ph).json()
+    assert r["block_active"] is True and r["proxy_removed"] is False and r["restarting"] is False
+    assert fq.db.get_setting("trusted_proxies") == [ENTRY] and fq.db.get_setting("nginx_undo") == {"proxy": True}
+
+
+# ---------------------------------------------------------------- review 1.2.2: save_settings with both at once
+def test_settings_networks_and_proxies_checked_against_each_other(client, sup):
+    ph, _, _ = setup_family(client)
+    fq = client.app.state.fq
+    _nginx_at("172.30.33.4")
+    nginx = TestClient(client.app, client=NGINX, headers={**ph, "X-Forwarded-For": "192.168.1.5"})
+    # trusting NGINX and allowing the home network in one go: this parent is 192.168.1.5 – allowed
+    r = nginx.put("/api/parent/settings", json={"trusted_proxies": [ENTRY], "allowed_networks": ["192.168.1.0/24"]})
+    assert r.status_code == 200, r.text
+    assert fq.db.get_setting("allowed_networks") == ["192.168.1.0/24"] and fq.db.get_setting("trusted_proxies") == [ENTRY]
+    # no longer trusting NGINX while only the home network is allowed: this parent would be 172.30.33.4 – refused
+    r = nginx.put("/api/parent/settings", json={"trusted_proxies": [], "allowed_networks": ["192.168.1.0/24"]})
+    assert r.status_code == 400 and "lock you out" in r.json()["detail"]
+    assert fq.db.get_setting("trusted_proxies") == [ENTRY]
+    # the other way: new networks that leave out the address the new proxies give
+    r = nginx.put("/api/parent/settings", json={"trusted_proxies": [ENTRY], "parent_networks": ["172.30.33.4"]})
+    assert r.status_code == 400 and "lock you out" in r.json()["detail"]
+    fq.db.set_setting("allowed_networks", [])

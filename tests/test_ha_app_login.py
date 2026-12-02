@@ -305,3 +305,29 @@ def test_behind_https_proxy_the_login_is_the_same_origin(fake_ha):
             fq.db.set_setting("ha_app_login_url", "https://ha.example.org")        # the parents' address still wins
             assert run(haauth.browser_base(fq, "https://ha.yota.ch/familyquest-beta/")) == "https://ha.example.org"
             assert "https://ha.yota.ch" not in run(haauth.server_bases(fq))      # never an address from the request
+
+
+def test_auto_address_behind_nginx_is_the_https_domain(client, fake_ha):
+    """Behind the NGINX app uvicorn only sees http (no proxy headers): the automatic Home Assistant address and the test
+    must come from the App URL – https://<domain>, never http://<domain>:8123."""
+    from familyquest import netinfo
+    ph, *_ = _family(client)
+    fq = client.app.state.fq
+    fq.db.set_setting("public_url", "https://ha.example.org/familyquest/")
+    fq.db.set_setting("trusted_proxies", [netinfo.NGINX_PROXY])
+    netinfo._NGINX_IPS.update(ips=["172.30.33.4"], at=netinfo._now())
+    try:
+        nginx = TestClient(client.app, client=("172.30.33.4", 4000), base_url="http://ha.example.org",
+                           headers={**ph, "X-Forwarded-For": "192.168.1.5", "X-Forwarded-Proto": "https"})
+        assert nginx.get("/api/parent/ha-app-login").json()["auto"] == "https://ha.example.org"
+        assert nginx.post("/api/parent/ha-app-login/test", json={"url": ""}).json()["url"] == "https://ha.example.org"
+        # not trusted (yet), but the Host is the one of the App URL: the same
+        fq.db.set_setting("trusted_proxies", [])
+        nginx.headers.pop("X-Forwarded-For")
+        assert nginx.get("/api/parent/ha-app-login").json()["auto"] == "https://ha.example.org"
+        assert nginx.post("/api/parent/ha-app-login/test", json={"url": ""}).json()["url"] == "https://ha.example.org"
+        # the direct port in the home network: Home Assistant on its own port, as before
+        assert client.get("/api/parent/ha-app-login", headers=ph).json()["auto"] == "http://testserver:8123"
+        assert client.post("/api/parent/ha-app-login/test", json={"url": ""}, headers=ph).json()["url"] == "http://testserver:8123"
+    finally:
+        netinfo._NGINX_IPS.update(ips=[], at=None)

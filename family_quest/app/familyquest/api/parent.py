@@ -1164,9 +1164,14 @@ def save_settings(body: dict[str, Any], request: Request, me: dict = Parent) -> 
                 nets[k] = netfilter.parse(body[k])
             except ValueError as e:
                 raise HTTPException(400, str(e)) from None
+    # network lists and trusted proxies in one request: each is checked against the NEW values of the other – the
+    # address of this parent is the one the new trusted proxies give, the lock-out check uses the new networks
+    if "public_url" in body or "trusted_proxies" in body:      # the same checks as PUT /public-access
+        clean = _clean_public_access(fq, request, body, nets)
+        body = {**body, **clean}
     if nets:
         # never lock out the parent who is saving
-        ip = loginlog.client_ip(request)
+        ip = _ip_with(fq, request, body["trusted_proxies"]) if "trusted_proxies" in body else loginlog.client_ip(request)
         for k in ("allowed_networks", "parent_networks"):
             if not netfilter.allowed(ip, nets.get(k, fq.db.get_setting(k) or [])):
                 raise HTTPException(400, _t("This would lock you out – your device ({0}) is not in these networks").replace("{0}", ip))
@@ -1175,8 +1180,6 @@ def save_settings(body: dict[str, Any], request: Request, me: dict = Parent) -> 
         if guests and netfilter.allowed(ip, guests) and not (family and netfilter.allowed(ip, family)):
             raise HTTPException(400, _t("This would lock you out – your device ({0}) would only be a guest").replace("{0}", ip))
         body = {**body, **nets}
-    if "public_url" in body or "trusted_proxies" in body:      # the same checks as PUT /public-access
-        body = {**body, **_clean_public_access(fq, request, body)}
     if body.get("parent_ha_only"):
         u = ha_user(request)
         if not u or profile_settings(me).get("ha_user_id") != u["id"]:
@@ -1655,10 +1658,13 @@ async def direct_access(request: Request, me: dict = Parent) -> dict:
     """Is direct access on, which host port is mapped to 8099 and which IP has Home Assistant (Supervisor API) – plus
     the public address (reverse proxy), the trusted proxies, the address a trusted proxy reports for this request
     (only a suggestion) and `base`: where links, QR codes and posters point to."""
-    from ..netinfo import app_base, home_access
+    from ..netinfo import NGINX_PROXY, app_base, has_nginx_entry, home_access, proxy_label, refresh_nginx_ips
     fq = app_of(request)
     acc = await home_access(fq.settings)
-    return {**acc, "public_url": fq.db.get_setting("public_url") or "", "trusted_proxies": fq.db.get_setting("trusted_proxies") or [],
+    proxies = fq.db.get_setting("trusted_proxies") or []
+    ips = await refresh_nginx_ips(fq.settings) if has_nginx_entry(proxies) or fq.settings.ha_token else []
+    return {**acc, "public_url": fq.db.get_setting("public_url") or "", "trusted_proxies": proxies,
+            "nginx_proxy": {"entry": NGINX_PROXY, "ips": ips, "label": proxy_label(ips)},
             "detected": _detected_public_url(request), "base": app_base(fq, acc), "via_proxy": _via_proxy(request)}
 
 
@@ -1687,10 +1693,32 @@ def _detected_public_url(request: Request) -> str | None:
         return None
 
 
-def _clean_public_access(fq, request: Request, body: dict) -> dict:
+class _Overlay:
+    """fq.db.get_setting with some settings replaced by the values about to be saved – for netfilter.check."""
+
+    def __init__(self, fq, values: dict):
+        self.db, self._fq, self._v = self, fq, values
+
+    def get_setting(self, k):
+        return self._v[k] if k in self._v else self._fq.db.get_setting(k)
+
+
+def _ip_with(fq, request: Request, proxies: list[str]) -> str:
+    """The address of this request as Family Quest would see it with these trusted proxies (the entry «NGINX app»
+    becomes its current addresses)."""
+    from ..netinfo import expand_proxies
+    host = request.client.host if request.client else ""
+    nets = expand_proxies(fq.settings, proxies)
+    trusted = host == INGRESS_IP or (bool(nets) and netfilter.allowed(host, nets))
+    return loginlog.forwarded_ip(host, request.headers, nets) if trusted else host
+
+
+def _clean_public_access(fq, request: Request, body: dict, nets: dict | None = None) -> dict:
     """public_url and trusted_proxies checked and normalised (400 with the reason). Trusted proxies that would make the
-    saving parent's own address one that may not open the parent area are refused (like the network lists)."""
-    from ..netinfo import clean_public_url
+    saving parent's own address one that may not open the parent area are refused (like the network lists) – checked
+    against `nets`, the network lists saved in the same request, else the saved ones. The entry «NGINX app»
+    (netinfo.NGINX_PROXY) stands for the NGINX app's own address."""
+    from ..netinfo import clean_proxies, clean_public_url
     out = {}
     if "public_url" in body:
         if body["public_url"] is not None and not isinstance(body["public_url"], str):
@@ -1706,18 +1734,16 @@ def _clean_public_access(fq, request: Request, body: dict) -> dict:
         if not isinstance(v, list) or len(v) > 50 or not all(isinstance(x, str) for x in v):
             raise HTTPException(400, _t("Trusted proxies: a list of addresses or networks"))
         try:
-            nets = netfilter.parse(v)
+            proxies = clean_proxies(v)
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
-        for n in nets:                         # «every address» would let anybody claim any address
-            if "-" not in n and ipaddress.ip_network(n).prefixlen == 0:
+        for n in proxies:                      # «every address» would let anybody claim any address
+            if "/" in n and ipaddress.ip_network(n).prefixlen == 0:
                 raise HTTPException(400, _t("Not a network: {0}").replace("{0}", n))
-        host = request.client.host if request.client else ""
-        trusted = host == INGRESS_IP or (bool(nets) and netfilter.allowed(host, nets))
-        ip = loginlog.forwarded_ip(host, request.headers, nets) if trusted else host
-        if netfilter.check(fq, ip, "/api/parent/"):
+        ip = _ip_with(fq, request, proxies)
+        if netfilter.check(_Overlay(fq, nets or {}), ip, "/api/parent/"):
             raise HTTPException(400, _t("This would lock you out – your device ({0}) is not in these networks").replace("{0}", ip))
-        out["trusted_proxies"] = nets
+        out["trusted_proxies"] = proxies
     return out
 
 
@@ -1731,8 +1757,12 @@ class PublicAccessIn(BaseModel):
 async def save_public_access(body: PublicAccessIn, request: Request, me: dict = Parent) -> dict:
     """The public address of the app (links, QR codes, posters – e.g. https://ha.example.org/familyquest/ behind the NGINX
     app; "" = automatic) and the reverse proxies whose forwarded address is read."""
+    from ..netinfo import has_nginx_entry, refresh_nginx_ips
     fq = app_of(request)
     data = {k: v for k, v in body.model_dump(exclude_unset=True).items()}
+    if isinstance(data.get("trusted_proxies"), (str, list)) and has_nginx_entry(
+            re.split(r"[\s,;]+", data["trusted_proxies"]) if isinstance(data["trusted_proxies"], str) else data["trusted_proxies"]):
+        await refresh_nginx_ips(fq.settings)              # the lock-out check needs the NGINX app's address
     clean = _clean_public_access(fq, request, data)
     def save():
         for k, v in clean.items():
@@ -1801,7 +1831,7 @@ async def nginx_setup(body: NginxSetupIn, request: Request, me: dict = Parent) -
     if not body.confirm:
         raise HTTPException(400, _t("Please confirm the changes in the NGINX app first"))
     fq = app_of(request)
-    # 172.30.32.0/23 into the trusted proxies: the same checks as PUT /public-access (lock-out included)
+    # the entry «NGINX app» into the trusted proxies: the same checks as PUT /public-access (lock-out included)
     check = lambda nets: _clean_public_access(fq, request, {"trusted_proxies": nets})["trusted_proxies"]   # noqa: E731
     return await _nginx_run(lambda: setup(fq, overwrite=body.overwrite, who=str(me.get("name") or ""), check_proxies=check))
 
@@ -1818,9 +1848,13 @@ async def nginx_undo(request: Request, me: dict = Parent) -> dict:
 
 
 def _via_nginx(request: Request) -> bool:
-    """This request comes from the Home Assistant network but not through ingress – i.e. through the NGINX app: after
-    an undo this page is no longer reachable at its address."""
+    """This request comes through the NGINX app (its known address – else, while it is unknown, from the Home Assistant
+    network but not through ingress): after an undo this page is no longer reachable at its address."""
+    from ..netinfo import nginx_proxy_ips
     host = request.client.host if request.client else ""
+    ips = nginx_proxy_ips()
+    if ips:
+        return host in ips
     return host != INGRESS_IP and netfilter.allowed(host, [netfilter.SUPERVISOR_NET])
 
 

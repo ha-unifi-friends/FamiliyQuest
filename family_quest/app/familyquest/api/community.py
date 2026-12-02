@@ -2830,7 +2830,7 @@ def _with_wifi(fq, out: dict) -> dict:
     from ..netinfo import app_base
     if isinstance(out.get("access"), dict):
         out["access"]["base"] = app_base(fq, out["access"])
-        for k in ("hostname", "networks"):                  # the NGINX help's details: only for the parents
+        for k in ("hostname", "networks", "ipv6_networks"):  # the NGINX help's details: only for the parents
             out["access"].pop(k, None)
     if fq.db.get_setting("guest_wifi_qr"):
         out["wifi"] = True

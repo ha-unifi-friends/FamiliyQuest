@@ -24,14 +24,35 @@
   work yet» with a big button), «🔄 Update HTTPS» after a change of the App URL, and «↩ Undo». For this the app now
   has the Supervisor role `manager` (used only for the NGINX app, only on request); the manual block stays as a
   fallback.
-- **HTTPS setup trusts the NGINX app:** the setup now also adds `172.30.32.0/23` to the trusted proxies (checklist
+- **HTTPS setup trusts the NGINX app:** the setup now also adds the NGINX app to the trusted proxies (checklist
   item «Trusted proxy (NGINX app)»; an existing list is kept, the lock-out check still applies; «↩ Undo» removes it
   again only if the setup added it). HTTPS only counts as active with it – otherwise the banner says «⚠️ Family Quest
   does not trust the NGINX app yet – everyone is blocked». Without it every phone behind NGINX got «Access from this
-  network is not allowed – 172.30.33.x»: that page (and the API answer) now explains to add `172.30.32.0/23` to the
+  network is not allowed – 172.30.33.x»: that page (and the API answer) now explains to add the NGINX app to the
   trusted proxies when the refused address is in the Home Assistant network and the request came with
   `X-Forwarded-For` – only a hint, nothing is trusted by itself. The trusted-proxies field no longer shows a grey
   `172.30.32.0/23` that looked like a saved value.
+- **HTTPS setup – security review:**
+  - The setup now trusts **only the NGINX app** as a proxy («NGINX app (172.30.33.x)», stored as `core-nginx-proxy`)
+    instead of the whole Home Assistant network `172.30.32.0/23` – there Home Assistant Core, apps with host network
+    and every other app could have claimed any address in `X-Forwarded-For`. Family Quest looks up the NGINX app's
+    address at runtime (Supervisor, else DNS) and again every 60 seconds. A `172.30.32.0/23` added by an earlier setup
+    is replaced automatically; one typed by hand stays. The button under *Trusted proxies* is now **+ NGINX app**.
+  - Behind a trusted proxy an address of the Home Assistant network in `X-Forwarded-For` is no longer skipped (only
+    through Home Assistant ingress).
+  - The NGINX block always starts with `deny 172.30.32.0/23` (and the IPv6 Home Assistant network): a tunnel app that
+    forwards to the NGINX app can no longer let the internet in through `172.16.0.0/12`.
+  - The block also lets in the *guest networks* and the global IPv6 prefixes of Home Assistant's networks (phones
+    with a `2a02:…` address got «403 Forbidden»).
+  - The `manager` role is limited in code: every Supervisor call goes through a fixed list of paths (this app, the
+    network, Home Assistant's port, and only the NGINX app's info / options / restart / start) – never another app.
+  - The test tells Family Quest's own «403» (e.g. the network filter) apart from NGINX's; the setup is refused while
+    direct access is off («Direct access must be on»).
+  - «↩ Undo» restarts the NGINX app only when it runs and something changed, never starts a stopped one, and removes
+    Family Quest's block from `/share` (with `customize` already on before the setup it stayed active).
+  - «Sign in with Home Assistant»: behind the NGINX app the automatic address and the test in the parent settings
+    now show `https://<domain>` instead of `http://<domain>:8123`.
+  - Saving network lists and trusted proxies in one go checks each against the new value of the other.
 - **Fix:** «✕ Load failed» during the HTTPS setup when the parent area itself was open through the NGINX app – the
   restart cut the request. Setup, «Update HTTPS» and «Undo» now answer first and restart the NGINX app a second later
   in the background; the dialog shows «⏳ NGINX is restarting …» and waits (up to 60 seconds, no answer in between is

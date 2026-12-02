@@ -41,7 +41,7 @@ def _proxy_hint(request: Request, ip: str) -> str | None:
     proxies = loginlog.trusted_proxies(request)
     if proxies and netfilter.allowed(ip, proxies):
         return None
-    return _t("Family Quest only sees the address of a proxy (e.g. the NGINX app). In the parent area › Settings › Link for tablets and phones, add 172.30.32.0/23 to the trusted proxies.")  # noqa: E501
+    return _t("Family Quest only sees the address of a proxy (e.g. the NGINX app). In the parent area › Settings › Link for tablets and phones, add the NGINX app to the trusted proxies («+ NGINX app»).")  # noqa: E501
 
 
 def create_app(settings: Settings | None = None, fq: FamilyQuest | None = None) -> FastAPI:
@@ -53,6 +53,10 @@ def create_app(settings: Settings | None = None, fq: FamilyQuest | None = None) 
     async def lifespan(app: FastAPI):
         core = app.state.fq
         await asyncio.to_thread(core.packs.sync_folders, settings.packs_dirs)   # never a write on the event loop
+        from . import netinfo
+        netinfo.remember_loop()             # the trusted proxy «NGINX app»: its address is looked up in the background
+        if netinfo.has_nginx_entry(core.db.get_setting("trusted_proxies") or []):
+            netinfo.nginx_proxy_ips(settings)
         core.db.start_backup_watch(settings.data_dir)     # hot backups by Home Assistant pause the writes (hotbackup.py)
         from . import integration
         asyncio.get_running_loop().run_in_executor(None, integration.install_on_start, core)   # HA integration: update /config copy
