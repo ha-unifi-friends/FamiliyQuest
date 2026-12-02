@@ -125,7 +125,11 @@ function isNabuCasa(v) {
 
 function linkSection() {
   const pub = h("input", { type: "url", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("App URL") });
-  const proxies = h("input", { type: "text", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("Trusted proxies") });   // no placeholder: a grey 172.30.32.0/23 looked like a saved value
+  const proxies = h("input", { type: "text", spellcheck: false, autocomplete: "off", translate: "no", "aria-label": T("Trusted proxies") });   // no placeholder: a grey value looked like a saved one
+  // the entry «NGINX app» (core-nginx-proxy: only the NGINX app's own address, looked up by Family Quest) is shown as a
+  // chip next to the field, never as text in it; the field holds the parents' own addresses and networks
+  let nginxOn = false;
+  const isNginxEntry = v => String(v || "").trim().toLowerCase() === NGINX_ENTRY;
   const qr = h("div.qr-box"), warn = h("div"), shown = h("p.small.link-now", { translate: "no" }), msg = h("p.small.bad", { role: "alert", hidden: true });
   const autoHint = h("span.hint"), detected = h("div.row.wrap.small", { hidden: true }), proxyTip = h("div.row.wrap.small");
   const back = h("button.btn.small.ghost", { type: "button", hidden: true }, "↺ ", T("Back to automatic"));
@@ -148,7 +152,7 @@ function linkSection() {
     httpsBanner(banner, st, { setup: () => httpsSetupDialog({ onDone: refresh, openManual }), undo: () => httpsUndo(refresh, banner) });
     return st;
   };
-  // after setup / undo: the trusted proxies may have changed (172.30.32.0/23 added or removed) – the form shows them
+  // after setup / undo: the trusted proxies may have changed («NGINX app» added or removed) – the form shows them
   const refresh = async () => {
     try { show(await api("parent/direct-access")); } catch {}
     return loadStatus();
@@ -168,7 +172,8 @@ function linkSection() {
     pub.value = d.public_url || "";
     pub.placeholder = appBase({ ...d, base: null });
     autoHint.textContent = I18N.tr(T("Empty = automatic: {0}")).replace("{0}", appBase({ ...d, base: null }));
-    proxies.value = (d.trusted_proxies || []).join(", ");
+    nginxOn = (d.trusted_proxies || []).some(isNginxEntry);
+    proxies.value = (d.trusted_proxies || []).filter(x => !isNginxEntry(x)).join(", ");
     back.hidden = !d.public_url;
     warn.replaceChildren(d.enabled === false ? h("p.warn-text",
       T("Direct access is still off: in Home Assistant open the app → Configuration, switch on direct_access and restart the app.")) : "");
@@ -178,12 +183,24 @@ function linkSection() {
     tip();
     draw();
   };
-  const tip = () => {
-    const has = proxies.value.split(/[\s,;]+/).includes("172.30.32.0/23");
-    proxyTip.replaceChildren(...(has ? [] : [h("button.btn.small.ghost", { type: "button", translate: "no", onclick: () => {
-      proxies.value = [proxies.value.trim(), "172.30.32.0/23"].filter(Boolean).join(", "); tip();
-    } }, "+ 172.30.32.0/23"), h("span.muted", T("(Home Assistant network, NGINX app)"))]));
+  const nginxLabel = () => {
+    const ips = (d.nginx_proxy && d.nginx_proxy.ips) || [];
+    return ips.length ? I18N.tr(T("NGINX app ({0})")).replace("{0}", ips.join(", ")) : T("NGINX app");
   };
+  const tip = () => {
+    const typed = proxies.value.split(/[\s,;]+/).filter(Boolean);
+    if (typed.some(isNginxEntry)) {                     // typed by hand: becomes the chip
+      nginxOn = true;
+      proxies.value = typed.filter(x => !isNginxEntry(x)).join(", ");
+    }
+    proxyTip.replaceChildren(...(nginxOn
+      ? [h("span.chip.proxy-chip", "✓ ", h("span", { translate: "no" }, nginxLabel()),
+          h("button.btn.small.ghost", { type: "button", "aria-label": T("Remove"), title: T("Remove"), onclick: () => { nginxOn = false; tip(); } }, "✕")),
+        h("span.muted", T("(only the NGINX app – not the whole Home Assistant network)"))]
+      : [h("button.btn.small.ghost", { type: "button", onclick: () => { nginxOn = true; tip(); } }, "+ ", T("NGINX app")),
+        h("span.muted", T("(only the NGINX app – not the whole Home Assistant network)"))]));
+  };
+  const proxyValue = () => [proxies.value.trim(), nginxOn ? NGINX_ENTRY : ""].filter(Boolean).join(", ");
   const save = async body => {
     const before = d.public_url || "";
     try { const r = await call("parent/public-access", { method: "PUT", body }); show(r); toast(T("Saved"), "good");
@@ -202,7 +219,7 @@ function linkSection() {
     if (v === null) { draw(); pub.focus(); return; }
     if (v !== (d.public_url || "") && isNabuCasa(v)
       && !(await confirmDialog(T("This address only leads to the Home Assistant login – QR code and guest links will not work."), { ok: T("Save anyway"), danger: true }))) return;
-    save({ public_url: v, trusted_proxies: proxies.value });
+    save({ public_url: v, trusted_proxies: proxyValue() });
   } }, "✓ ", T("Save"));
   // 🔒 Over HTTPS: the block for the NGINX app of Home Assistant (copy, or write it to /share after a confirmation)
   const helpBody = h("div.nginx-body");
@@ -229,7 +246,7 @@ function linkSection() {
       h("p.small", "💡 ", T("Easier: «🔧 Set up HTTPS» does all of this by itself, the restart of the NGINX app included. The steps below are the manual way, e.g. without the manager role.")),
       h("p.warn-text", "⚠️ ", T("Whoever reaches Family Quest directly is only stopped by the PIN of the profiles. Only let your home network in (allow / deny in the block) and never open it to the internet without that.")),
       h("ol.small.nginx-steps",
-        h("li", T("Save the app URL above (e.g. https://ha.example.org/familyquest/) and add 172.30.32.0/23 to the trusted proxies.")),
+        h("li", T("Save the app URL above (e.g. https://ha.example.org/familyquest/) and add the NGINX app to the trusted proxies («+ NGINX app»).")),
         h("li", I18N.tr(T("Put this block into the file {0} – copy it, or let Family Quest write it.")).replace("{0}", "/share/" + sn.file)),
         h("li", T("In Home Assistant open the NGINX app › Configuration and set customize › active to true (default: nginx_proxy_default*.conf).")),
         h("li", T("Restart the NGINX app – then open the app URL."))),
@@ -252,7 +269,7 @@ function linkSection() {
       shown,
       h("label.field", h("span", T("App URL"), fieldInfo(T("Optional, e.g. https://ha.example.org/familyquest/ behind the NGINX app of Home Assistant. The QR code, the poster, guest invitations and the kiosk link then use it."))), pub, autoHint),
       nabu, detected, msg,
-      h("label.field", h("span", T("Trusted proxies"), fieldInfo(T("Needed behind NGINX for the right addresses of the devices (network filter, login log): Family Quest reads X-Forwarded-For only from these addresses – from nobody else. For the NGINX app of Home Assistant: 172.30.32.0/23."))), proxies),
+      h("label.field", h("span", T("Trusted proxies"), fieldInfo(T("Needed behind NGINX for the right addresses of the devices (network filter, login log): Family Quest reads X-Forwarded-For only from these addresses – from nobody else. For the NGINX app of Home Assistant: «+ NGINX app» – Family Quest looks up its address itself (it can change after a restart)."))), proxies),
       proxyTip,
       h("p.small.muted.nabu-hint", "☁️ ", T("Away from home with Nabu Casa: open Family Quest in Home Assistant (sidebar) – parents and children linked to a Home Assistant user. QR code, tablets without login and guests need the home network or your own domain (NGINX).")),
       h("div.row.wrap", saveBtn, back,
@@ -261,6 +278,14 @@ function linkSection() {
 }
 
 // ---------------------------------------------------------------- HTTPS through the NGINX app: banner, setup, undo
+const NGINX_ENTRY = "core-nginx-proxy";         // the trusted proxy «NGINX app» (netinfo.NGINX_PROXY)
+
+/** «NGINX app (172.30.33.4)» – the trusted proxy the setup adds: only the NGINX app's current address. */
+function proxyLabel(st) {
+  const ips = (st && st.proxy_ips) || [];
+  return ips.length ? I18N.tr(T("NGINX app ({0})")).replace("{0}", ips.join(", ")) : T("NGINX app");
+}
+
 /** «Access from the network» (the network filter) further down the settings: open its fold and go there. */
 function openNetworkFilter() {
   const d = document.querySelector('details.set-fold[data-set="network"]');
@@ -291,6 +316,15 @@ function httpsBanner(el, st, { setup, undo }) {
   if (st.restarting) {
     cls = "info";
     body = [h("p.https-title", "⏳ ", T("NGINX is restarting …"))];
+  } else if (st.direct_off) {
+    cls = "warn";
+    body = [h("p.https-title", "⚠️ ", T("Direct access must be on")), h("p.small", st.direct_message), allowLine];
+  } else if (st.test === "refused_by_app") {
+    // NGINX passes the requests on, but Family Quest itself refuses them (its own 403): e.g. the network filter
+    cls = "warn";
+    body = [h("p.https-title", "⚠️ ", T("NGINX passes the requests on, but Family Quest refuses them")),
+      st.probe && st.probe.detail ? h("p.small", I18N.tr(T("Family Quest answers: {0}")).replace("{0}", I18N.tr(st.probe.detail))) : "",
+      allowLine, h("div.row.wrap", h("button.btn.small.ghost", { type: "button", onclick: setup }, "🔧 ", T("Check again")), undoBtn)];
   } else if (st.needs_update) {
     cls = "warn";
     body = [h("p.https-title", "⚠️ ", T("The HTTPS block is outdated – the App URL or the allowed networks changed")), allowLine,
@@ -342,7 +376,8 @@ async function httpsSetupDialog({ onDone, openManual }) {
   const installLink = () => P.info && P.info.via_ha
     ? h("a", { href: st.addon_link, target: "_top" }, T("Install the NGINX app in Home Assistant"))
     : T("Home Assistant › Settings › Apps › «NGINX Home Assistant SSL proxy» – install it, set your domain and start it.");
-  const testText = t => t === "ok" ? T("Family Quest answers at the App URL.")
+  const testText = (t, probe) => t === "ok" ? T("Family Quest answers at the App URL.")
+    : t === "refused_by_app" ? I18N.tr(T("NGINX passes the requests on, but Family Quest refuses them: {0}")).replace("{0}", I18N.tr((probe && probe.detail) || "403"))
     : t === "active" ? T("NGINX answers for the App URL – only the home network may come in.")
     : t === "unreachable" ? T("Home Assistant cannot reach the address itself – open the link on a device in the home network.")
     : T("The App URL does not lead to Family Quest yet.");
@@ -352,6 +387,7 @@ async function httpsSetupDialog({ onDone, openManual }) {
     const step = (k, fallback) => running && (!res || k === "restart" || k === "test") ? "run"
       : sp[k] ? (sp[k].ok ? "ok" : k === "test" || k === "restart" ? "bad" : "warn") : fallback;
     const test = res && res.probe ? res.probe.state : st.test;
+    const probe = res && res.probe ? res.probe : st.probe;
     const dom = sp.domain ? sp.domain : { ok: st.domain_matches, value: st.domain, want: st.host };
     const domainDetail = dom.ok === false
       ? I18N.tr(T("NGINX app: «{0}», App URL: «{1}» – Family Quest does not change the domain; set the same in both.")).replace("{0}", dom.value || "–").replace("{1}", dom.want || "–")
@@ -369,16 +405,16 @@ async function httpsSetupDialog({ onDone, openManual }) {
         defDetail || (!res && !st.customize_active ? T("will be switched on (customize › active)") : ""),
         !defDetail && !res && st.default_missing ? h("div", I18N.tr(T("customize › default is empty – will be set to {0}")).replace("{0}", "nginx_proxy_default*.conf")) : ""),
       row(domainDetail ? "warn" : step("domain", st.domain_matches ? "ok" : "todo"), T("Domain matches"), domainDetail || (st.domain ? h("span", { translate: "no" }, st.domain) : "")),
-      row(step("proxy", st.proxy_trusted ? "ok" : "todo"), T("Trusted proxy (NGINX app)"), h("code", { translate: "no" }, st.proxy_net || "172.30.32.0/23"),
+      row(step("proxy", st.proxy_trusted ? "ok" : "todo"), T("Trusted proxy (NGINX app)"), h("code", { translate: "no" }, proxyLabel(st)),
         !res && !st.proxy_trusted ? [" – ", T("will be added")] : ""),
-      row(running ? "run" : test === "ok" || test === "active" ? "ok" : test === "unreachable" ? "warn" : res ? "bad" : "todo", T("Test"), testText(test)));
+      row(running ? "run" : test === "ok" || test === "active" ? "ok" : test === "unreachable" ? "warn" : test === "refused_by_app" ? "bad" : res ? "bad" : "todo", T("Test"), testText(test, probe)));
   };
   const what = () => {
     const items = [];
     if (!st.file_current) items.push(h("li", I18N.tr(T("Write the NGINX block to {0}")).replace("{0}", "/share/" + st.file)));
     if (!st.customize_active) items.push(h("li", T("NGINX app: switch on «Custom configuration» (customize › active)")));
     if (st.default_missing) items.push(h("li", I18N.tr(T("NGINX app: set customize › default to {0} (it is empty)")).replace("{0}", "nginx_proxy_default*.conf")));
-    if (!st.proxy_trusted) items.push(h("li", I18N.tr(T("Family Quest: add {0} to the trusted proxies")).replace("{0}", st.proxy_net || "172.30.32.0/23")));
+    if (!st.proxy_trusted) items.push(h("li", I18N.tr(T("Family Quest: add {0} to the trusted proxies")).replace("{0}", proxyLabel(st))));
     items.push(h("li", T("Restart the NGINX app (everything behind it is offline for a few seconds)")));
     changes.replaceChildren(h("p", h("strong", T("What Family Quest changes:"))), h("ul.small", ...items),
       h("p.small", T("Nothing else in the NGINX app changes: domain, certificate, servers, Cloudflare and HSTS stay as they are.")),
@@ -389,6 +425,7 @@ async function httpsSetupDialog({ onDone, openManual }) {
   what();
   const manualBtn = () => h("button.btn.small.ghost", { type: "button", onclick: () => { m.close(); openManual && openManual(); } }, "📋 ", T("Show the manual steps"));
   if (st.error) note.replaceChildren(h("p.warn-text", "⚠️ ", st.message), h("p.small", T("The manual way still works:"), " ", manualBtn()));
+  if (st.direct_off) { note.replaceChildren(h("p.warn-text", "⚠️ ", st.direct_message)); return; }
   if (st.installed === false) { changes.replaceChildren(h("p.warn-text", T("First install the NGINX app – then open this dialog again."))); return; }
   if (st.error) return;
   go.disabled = false;
@@ -487,6 +524,7 @@ async function httpsUndo(after, banner) {
     banner.hidden = false;
     return;
   }
+  if (!r.restarting) toast(T("Undone"), "good");      // nothing the NGINX app reads changed, or it is stopped: no restart
   if (r.restarting) {
     httpsBanner(banner, { https: true, restarting: true }, {});
     try {

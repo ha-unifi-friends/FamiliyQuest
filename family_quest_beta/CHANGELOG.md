@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.2-beta.19
+
+- Security: behind NGINX Family Quest trusts only the NGINX app itself (looked up by name), no longer the whole Home Assistant network; the NGINX block always denies the internal Home Assistant network (no tunnel bypass)
+- Security: Supervisor calls are limited in code to the NGINX app and the app's own info
+- Guests from the guest networks and IPv6 phones of the home network are let in by NGINX
+- Undo no longer starts a stopped NGINX app and removes the Family Quest block; the test tells NGINX from Family Quest refusing; setup warns when direct access is off
+- Sign in with Home Assistant: the parent settings show and test the right https address behind NGINX
+
 ## 1.2.2-beta.18
 
 - Fix: without own allowed networks the NGINX block only let in the network of Home Assistant itself - phones in another home network (VLAN) got 403; it now allows all private home networks (192.168/16, 10/8, 172.16/12, IPv6 fc00::/7), never the internet
